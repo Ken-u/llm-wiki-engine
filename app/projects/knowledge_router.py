@@ -32,6 +32,7 @@ DEFAULT_KNOWLEDGE_SYSTEM_PROMPT = (
 class KnowledgeApiResponse(BaseModel):
     enabled: bool
     model_name: str
+    public: bool = False
     base_url: str
     api_token_configured: bool
     agent_id: str | None = None
@@ -42,6 +43,7 @@ class KnowledgeApiResponse(BaseModel):
 class KnowledgeApiUpdate(BaseModel):
     enabled: bool | None = None
     model_name: str | None = Field(default=None, max_length=128)
+    public: bool | None = None
     system_prompt: str | None = None
     max_tool_calls: int | None = Field(default=None, ge=1, le=50)
 
@@ -76,6 +78,7 @@ async def get_knowledge_api(
     return KnowledgeApiResponse(
         enabled=proj.knowledge_api_enabled,
         model_name=proj.knowledge_api_model_name or "",
+        public=proj.knowledge_api_public,
         base_url="/v1",
         api_token_configured=token_exists,
         agent_id=proj.knowledge_agent_id,
@@ -115,6 +118,9 @@ async def update_knowledge_api(
         if body.enabled and not proj.knowledge_agent_id:
             agent = await _ensure_knowledge_agent(db, proj, user)
             proj.knowledge_agent_id = agent.id
+
+    if body.public is not None:
+        proj.knowledge_api_public = body.public
 
     # Update agent settings if provided
     if proj.knowledge_agent_id and (body.system_prompt is not None or body.max_tool_calls is not None):

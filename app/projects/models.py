@@ -29,6 +29,9 @@ class Project(Base):
 
     knowledge_api_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     knowledge_api_model_name: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    # Public knowledge API: any authenticated API-token user may query this
+    # project's knowledge tools without being a project member.
+    knowledge_api_public: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0")
     knowledge_agent_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("agents.id", ondelete="SET NULL"), nullable=True, default=None
     )

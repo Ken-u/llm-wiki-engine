@@ -86,6 +86,35 @@ app.include_router(runtime_router)
 app.include_router(openai_router)
 
 
+def _mount_mcp() -> None:
+    """Mount the MCP server at /mcp (runtime mode: static API key auth)."""
+    from app.agents.tools import ToolContext
+    from app.mcp.adapter import mount_mcp_server
+    from app.mcp.auth import BearerAuthMiddleware
+    from app.runtime.projects import get_case_project, get_knowledge_project
+
+    async def ctx_provider(project_name: str | None):
+        # Runtime is single-project; the optional project argument is accepted
+        # but ignored (schema parity with the multi-project engine mount).
+        settings = get_runtime_config()
+        return ToolContext(
+            main_projects=[get_knowledge_project(settings)],
+            ticket_project=get_case_project(settings),
+        )
+
+    mount_mcp_server(
+        app,
+        "/mcp",
+        "LLM Wiki Runtime",
+        ctx_provider,
+        multi_project=False,
+        auth_middleware=lambda inner: BearerAuthMiddleware(inner, "runtime"),
+    )
+
+
+_mount_mcp()
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}

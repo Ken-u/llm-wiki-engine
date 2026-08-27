@@ -123,6 +123,8 @@ Authorization: Bearer {raw_token}
 
 Only read source documents through `source_ref` values returned by chat. Do not guess filenames or paths. Do not list raw documents.
 If the knowledge base does not contain an answer, say so clearly.
+
+MCP alternative: if your client supports Model Context Protocol, you can instead connect to `{base_url}/mcp` (Streamable HTTP, same Bearer token) and call the knowledge tools (`search_wiki`, `read_wiki_page`, `read_raw`, `grep_raw`, ...) directly.
 """
 
 

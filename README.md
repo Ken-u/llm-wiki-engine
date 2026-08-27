@@ -123,6 +123,7 @@ POST /api/cases/search
 POST /api/indexes/rebuild        # target: knowledge | cases | all
 GET  /v1/models
 POST /v1/chat/completions       # 支持 stream=true
+MCP  /mcp                        # MCP server（Streamable HTTP，同 runtime API key）
 ```
 
 Runtime 自带的网页由相邻仓库 `../llm-wiki-ui` 的 runtime 专用入口构建而来。若本地存在该目录，打包脚本会先执行 `npm --prefix ../llm-wiki-ui run build:runtime` 并刷新 `app/runtime/ui_dist`；若只想使用当前已生成的静态产物，可设置 `SKIP_RUNTIME_UI_BUILD=1`。
@@ -314,6 +315,24 @@ curl -X POST "http://engine:8000/v1/chat/completions" \
 ```
 
 **限制**：不支持客户端传入 `tools`/`tool_choice`/`functions`（返回 400）；暂不支持 `stream: true`。
+
+### MCP Server（把工具链暴露给外部 Agent）
+
+除 chat API 外，引擎还提供 MCP（Model Context Protocol）server，把 Agent 内部的 8 个知识工具（`search_wiki`、`read_wiki_page`、`get_wiki_index`、`get_project_purpose`、`read_raw`、`grep_raw`、`search_ticket_cases`、`read_ticket_case`）直接暴露给用户自己的 Agent（如 Claude Code），由外部 Agent 自主编排搜索与读取。
+
+两个入口共用同一套工具实现：
+
+- **完整版 engine**：`http://engine:8000/mcp`，鉴权用用户 API token（与 `/v1` 相同的 `Bearer lwu_...`）。多项目模式：先调 `list_projects` 发现可访问的项目，再在其他工具里用可选 `project` 参数（填项目的虚拟模型名 `knowledge_api_model_name`）切换。访问规则：项目成员，或项目在知识 API 设置里开启了**公开访问**（`public`，任何有效 token 开箱即用，适合对接内部 Agent 平台）。
+- **Runtime 精简版**：`http://127.0.0.1:8012/mcp`，鉴权用 `runtime-config.yaml` 里的静态 `server.api_key`（未配置则免鉴权）。单项目模式，`project` 参数可省略。
+
+接入示例（Claude Code）：
+
+```bash
+claude mcp add --transport http llm-wiki http://127.0.0.1:8012/mcp \
+  --header "Authorization: Bearer YOUR_RUNTIME_API_KEY"
+```
+
+也可用 MCP Inspector 调试：`npx @modelcontextprotocol/inspector`，连接 `http://127.0.0.1:8012/mcp`（Streamable HTTP）。
 
 ### Agent / Admin
 

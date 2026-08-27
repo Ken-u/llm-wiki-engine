@@ -155,6 +155,7 @@ async def _auto_migrate(conn) -> None:
         ("projects", "ingest_paused", "BOOLEAN DEFAULT 0"),
         ("projects", "knowledge_api_enabled", "BOOLEAN DEFAULT 0"),
         ("projects", "knowledge_api_model_name", "TEXT DEFAULT ''"),
+        ("projects", "knowledge_api_public", "BOOLEAN DEFAULT 0"),
         ("projects", "knowledge_agent_id", "TEXT DEFAULT NULL REFERENCES agents(id) ON DELETE SET NULL"),
         ("projects", "project_type", "TEXT DEFAULT 'knowledge_base'"),
         ("projects", "case_index_auto_rebuild", "BOOLEAN DEFAULT 0"),

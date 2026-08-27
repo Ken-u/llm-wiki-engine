@@ -78,6 +78,10 @@ app.include_router(knowledge_api_router)
 app.include_router(openai_compat_router)
 app.include_router(case_index_router)
 
+from app.mcp.engine import mount_engine_mcp  # noqa: E402
+
+mount_engine_mcp(app)
+
 
 @app.get("/health")
 async def health():

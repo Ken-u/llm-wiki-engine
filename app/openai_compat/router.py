@@ -155,8 +155,15 @@ async def chat_completions(
             f"未找到模型 '{base_model}'，请确认模型名称正确且已启用。",
         )
 
-    # Verify membership
-    await check_membership(db, project.id, user)
+    # Verify membership OR the project's knowledge API is public
+    if not (project.knowledge_api_public or user.role == "admin"):
+        try:
+            await check_membership(db, project.id, user)
+        except HTTPException:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                f"无权访问模型 '{base_model}'。该项目的知识 API 未开放公开访问，请联系项目管理员添加成员。",
+            )
 
     # Extract user message (last message with role=user)
     user_message = ""

@@ -22,6 +22,7 @@ datas += collect_data_files("tiktoken")
 
 hiddenimports = []
 hiddenimports += collect_submodules("lancedb")
+hiddenimports += collect_submodules("mcp")
 hiddenimports += [
     "litellm",
     "litellm.llms",
