@@ -1,9 +1,10 @@
 """MCP mount for the full engine (multi-project mode).
 
 Tools accept an optional ``project`` argument (the project's display
-``name``) which is resolved to a Project with ``knowledge_api_enabled``
-set, then authorized via project membership — mirroring
-``app.openai_compat.router`` behavior for the ``/v1`` API.
+``name``). A project is accessible over MCP when the user is a member
+(admins see all) OR the project is public — ``knowledge_api_public`` or
+bound to at least one public Agent — mirroring the Agent-side visibility
+semantic (公开的就能扫到).
 
 Authentication uses the engine user-token scheme (JWT or ``UserApiToken``,
 see ``app.mcp.auth`` engine mode); the resolved ``User`` is stored in the
@@ -33,30 +34,49 @@ logger = logging.getLogger("app.mcp")
 current_user: contextvars.ContextVar[Any] = contextvars.ContextVar("mcp_user", default=None)
 
 
-async def _resolve_project(db, project_name: str | None) -> Project | None:
-    """Resolve a project display name to an enabled project.
+async def _resolve_project(db, project_name: str | None, user: Any = None) -> Project | None:
+    """Resolve a project display name to a knowledge-base project.
 
-    ``None`` selects the first enabled project (single-project convenience).
+    ``project_name=None`` selects the first accessible project (single-project
+    convenience). With a ``user``, candidates are filtered by MCP access
+    (membership OR public).
     """
-    if not project_name:
-        return (
-            await db.execute(
-                select(Project).where(Project.knowledge_api_enabled == True)  # noqa: E712
-            )
-        ).scalars().first()
-    return (
+    stmt = select(Project).where(Project.project_type != "case_library")
+    if project_name:
+        stmt = stmt.where(Project.name == project_name)
+    stmt = stmt.order_by(Project.created_at)
+    for project in (await db.execute(stmt)).scalars():
+        if user is None or await _user_can_access(db, project, user):
+            return project
+    return None
+
+
+async def _bound_to_public_agent(db, project_id: str) -> bool:
+    """Project is bound to at least one Agent with ``is_public`` set."""
+    from app.agents.models import Agent, AgentProject
+
+    row = (
         await db.execute(
-            select(Project).where(
-                Project.name == project_name,
-                Project.knowledge_api_enabled == True,  # noqa: E712
+            select(AgentProject.id)
+            .join(Agent, Agent.id == AgentProject.agent_id)
+            .where(
+                AgentProject.project_id == project_id,
+                Agent.is_public == True,  # noqa: E712
             )
+            .limit(1)
         )
-    ).scalars().first()
+    ).scalar_one_or_none()
+    return row is not None
+
+
+async def _is_public(db, project: Project) -> bool:
+    """Public = knowledge_api_public OR bound to a public Agent."""
+    return bool(project.knowledge_api_public) or await _bound_to_public_agent(db, project.id)
 
 
 async def _user_can_access(db, project: Project, user) -> bool:
-    """Membership OR the project's knowledge API is marked public."""
-    if user.role == "admin" or project.knowledge_api_public:
+    """Admin OR membership OR public (Agent-side semantic: 公开的就能扫到)."""
+    if user.role == "admin" or await _is_public(db, project):
         return True
     try:
         await check_membership(db, project.id, user)
@@ -117,9 +137,9 @@ async def engine_ctx_provider(project_name: str | None) -> ToolContext:
         raise PermissionError("MCP request has no authenticated user")
 
     async with async_session() as db:
-        project = await _resolve_project(db, project_name)
+        project = await _resolve_project(db, project_name, user)
         if project is None:
-            raise LookupError(f"未找到启用了知识 API 的项目: {project_name or '(默认)'}")
+            raise LookupError(f"未找到可访问的知识库项目: {project_name or '(默认)'}")
         if not await _user_can_access(db, project, user):
             raise PermissionError(f"无权访问项目: {project.name}")
 
@@ -130,16 +150,16 @@ async def engine_ctx_provider(project_name: str | None) -> ToolContext:
 
 
 async def list_knowledge_projects(db: Any, user: Any) -> list[dict[str, Any]]:
-    """List knowledge-API projects visible to ``user`` (admin sees all).
+    """List knowledge-base projects visible to ``user`` over MCP (admin sees all).
 
-    Only projects with ``knowledge_api_enabled``, filtered to projects the
-    user can access (membership OR ``knowledge_api_public``). The returned
-    ``project`` value is the project display ``name`` — the value MCP tools
-    expect in their ``project`` argument.
+    Visible = membership OR public (``knowledge_api_public`` or bound to a
+    public Agent) — mirroring the Agent-side visibility semantic. The
+    returned ``project`` value is the project display ``name``, the value
+    MCP tools expect in their ``project`` argument.
     """
     rows = (
         await db.execute(
-            select(Project).where(Project.knowledge_api_enabled == True)  # noqa: E712
+            select(Project).where(Project.project_type != "case_library").order_by(Project.created_at)
         )
     ).scalars().all()
 
@@ -151,14 +171,14 @@ async def list_knowledge_projects(db: Any, user: Any) -> list[dict[str, Any]]:
             {
                 "project": project.name,
                 "description": project.description,
-                "public": project.knowledge_api_public,
+                "public": await _is_public(db, project),
             }
         )
     return projects
 
 
 LIST_PROJECTS_DESCRIPTION = (
-    "列出当前用户可访问的、启用了知识 API 的项目。"
+    "列出当前用户可访问的知识库项目。"
     "返回每个项目的名称（用作其他工具的 project 参数）和描述。"
     "多项目场景下先调用本工具发现可用的 project 取值。"
 )
@@ -227,7 +247,7 @@ def mount_engine_mcp(app: Any) -> None:
             "endpoint": "/mcp",
             "multi_project": True,
             "auth": "Bearer <用户 API Token 或登录 JWT>",
-            "auth_hint": "在右上角「生成 API Token」获取；管理员或项目成员可访问对应项目，标记为 public 的项目对所有登录用户开放。",
+            "auth_hint": "在右上角「生成 API Token」获取；可见项目 = 你参与的项目，以及绑定了公开 Agent 的项目（与 Agent 侧公开语义一致）。",
             "projects": await list_knowledge_projects(db, user),
             "tools": _tool_catalog(),
         }
