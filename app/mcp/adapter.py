@@ -8,8 +8,8 @@ APIs; the MCP layer adds protocol framing and per-request context resolution
 only.
 
 Multi-project mode (full engine): an optional ``project`` argument (the
-project's ``knowledge_api_model_name``) is injected into every tool schema and
-forwarded to the ``ctx_provider`` so it can resolve and authorize the project.
+project's display ``name``) is injected into every tool schema and forwarded
+to the ``ctx_provider`` so it can resolve and authorize the project.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ ContextProvider = Callable[[str | None], Awaitable[ToolContext]]
 
 PROJECT_ARG_SCHEMA: dict[str, Any] = {
     "type": "string",
-    "description": "知识库模型名（project 的 knowledge_api_model_name）。不传时使用默认知识库。",
+    "description": "项目名称。不传时使用默认知识库。",
 }
 
 

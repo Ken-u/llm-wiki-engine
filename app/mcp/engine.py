@@ -1,9 +1,9 @@
 """MCP mount for the full engine (multi-project mode).
 
-Tools accept an optional ``project`` argument (the project's
-``knowledge_api_model_name``) which is resolved to a Project with
-``knowledge_api_enabled`` set, then authorized via project membership —
-mirroring ``app.openai_compat.router`` behavior for the ``/v1`` API.
+Tools accept an optional ``project`` argument (the project's display
+``name``) which is resolved to a Project with ``knowledge_api_enabled``
+set, then authorized via project membership — mirroring
+``app.openai_compat.router`` behavior for the ``/v1`` API.
 
 Authentication uses the engine user-token scheme (JWT or ``UserApiToken``,
 see ``app.mcp.auth`` engine mode); the resolved ``User`` is stored in the
@@ -34,27 +34,24 @@ current_user: contextvars.ContextVar[Any] = contextvars.ContextVar("mcp_user", d
 
 
 async def _resolve_project(db, project_name: str | None) -> Project | None:
-    """Resolve a knowledge model name to an enabled project.
+    """Resolve a project display name to an enabled project.
 
     ``None`` selects the first enabled project (single-project convenience).
     """
     if not project_name:
         return (
             await db.execute(
-                select(Project).where(
-                    Project.knowledge_api_enabled == True,  # noqa: E712
-                    Project.knowledge_api_model_name != "",
-                )
+                select(Project).where(Project.knowledge_api_enabled == True)  # noqa: E712
             )
         ).scalars().first()
     return (
         await db.execute(
             select(Project).where(
-                Project.knowledge_api_model_name == project_name,
+                Project.name == project_name,
                 Project.knowledge_api_enabled == True,  # noqa: E712
             )
         )
-    ).scalar_one_or_none()
+    ).scalars().first()
 
 
 async def _user_can_access(db, project: Project, user) -> bool:
@@ -93,7 +90,7 @@ async def engine_ctx_provider(project_name: str | None) -> ToolContext:
         if project is None:
             raise LookupError(f"未找到启用了知识 API 的项目: {project_name or '(默认)'}")
         if not await _user_can_access(db, project, user):
-            raise PermissionError(f"无权访问项目: {project.knowledge_api_model_name or project.id}")
+            raise PermissionError(f"无权访问项目: {project.name}")
 
         # Rebind the ORM object to this session so lazy attributes resolve.
         ticket_project = await get_ticket_project(db, [project])
@@ -104,16 +101,14 @@ async def engine_ctx_provider(project_name: str | None) -> ToolContext:
 async def list_knowledge_projects(db: Any, user: Any) -> list[dict[str, Any]]:
     """List knowledge-API projects visible to ``user`` (admin sees all).
 
-    Mirrors ``/v1/models``: only projects with ``knowledge_api_enabled`` and a
-    non-empty model name, filtered to projects the user can access
-    (membership OR ``knowledge_api_public``).
+    Only projects with ``knowledge_api_enabled``, filtered to projects the
+    user can access (membership OR ``knowledge_api_public``). The returned
+    ``project`` value is the project display ``name`` — the value MCP tools
+    expect in their ``project`` argument.
     """
     rows = (
         await db.execute(
-            select(Project).where(
-                Project.knowledge_api_enabled == True,  # noqa: E712
-                Project.knowledge_api_model_name != "",
-            )
+            select(Project).where(Project.knowledge_api_enabled == True)  # noqa: E712
         )
     ).scalars().all()
 
@@ -123,8 +118,7 @@ async def list_knowledge_projects(db: Any, user: Any) -> list[dict[str, Any]]:
             continue
         projects.append(
             {
-                "project": project.knowledge_api_model_name,
-                "name": project.name,
+                "project": project.name,
                 "description": project.description,
                 "public": project.knowledge_api_public,
             }
@@ -134,7 +128,7 @@ async def list_knowledge_projects(db: Any, user: Any) -> list[dict[str, Any]]:
 
 LIST_PROJECTS_DESCRIPTION = (
     "列出当前用户可访问的、启用了知识 API 的项目。"
-    "返回每个项目的 knowledge_api_model_name（用作其他工具的 project 参数）、名称和描述。"
+    "返回每个项目的名称（用作其他工具的 project 参数）和描述。"
     "多项目场景下先调用本工具发现可用的 project 取值。"
 )
 
