@@ -82,4 +82,30 @@ async def build_status(settings: RuntimeSettings) -> dict:
             "api_key_configured": bool(settings.embedding.api_key),
         },
         "hooks": get_hook_results(),
+        "mcp": _build_mcp_status(settings),
+    }
+
+
+def _build_mcp_status(settings: RuntimeSettings) -> dict:
+    """MCP endpoint info for the UI (no secrets; auth_required only)."""
+    from app.agents.tools import ToolContext, get_tool_definitions
+
+    schema_ctx = ToolContext(main_projects=[], ticket_project=True)  # type: ignore[arg-type]
+    tools = [
+        {
+            "name": definition["function"]["name"],
+            "description": definition["function"].get("description", ""),
+        }
+        for definition in get_tool_definitions(schema_ctx)
+    ]
+    return {
+        "endpoint": "/mcp",
+        "multi_project": False,
+        "project": settings.knowledge.name,
+        "auth_required": bool(settings.server.api_key),
+        "auth_hint": (
+            "请求头 Authorization: Bearer <server.api_key>；"
+            "未配置 api_key 时无需鉴权。"
+        ),
+        "tools": tools,
     }
