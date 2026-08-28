@@ -23,7 +23,7 @@ from app.agents.service import get_ticket_project
 from app.agents.tools import ToolContext, get_tool_definitions
 from app.database import async_session
 from app.mcp.adapter import mount_mcp_server
-from app.mcp.auth import BearerAuthMiddleware
+from app.mcp.auth import BearerAuthMiddleware, _engine_user_from_token
 from app.projects.models import Project
 from app.projects.service import check_membership
 
@@ -79,9 +79,40 @@ class _UserScopeShim:
             current_user.reset(token)
 
 
+async def _user_from_mcp_request() -> Any:
+    """Resolve the user from the Authorization header of the current MCP request.
+
+    Streamable HTTP executes ``tools/call`` inside the session task spawned
+    at ``initialize`` time, so contextvars set by ASGI middleware
+    (``current_user``) do not propagate there. The SDK attaches the
+    originating HTTP request to each message (``request_ctx.request``), so
+    the bearer token is re-resolved from its headers per call.
+    """
+    from mcp.server.lowlevel.server import request_ctx
+
+    try:
+        request = request_ctx.get().request
+    except LookupError:
+        return None
+    if request is None:
+        return None
+    raw_token = (request.headers.get("authorization") or "").replace("Bearer ", "").strip()
+    if not raw_token:
+        return None
+    return await _engine_user_from_token(raw_token)
+
+
+async def _resolve_request_user() -> Any:
+    """Current user: middleware contextvar first, then per-request fallback."""
+    user = current_user.get()
+    if user is None:
+        user = await _user_from_mcp_request()
+    return user
+
+
 async def engine_ctx_provider(project_name: str | None) -> ToolContext:
     """Resolve the per-call ToolContext for the multi-project engine."""
-    user = current_user.get()
+    user = await _resolve_request_user()
     if user is None:
         raise PermissionError("MCP request has no authenticated user")
 
@@ -135,7 +166,7 @@ LIST_PROJECTS_DESCRIPTION = (
 
 async def _list_projects() -> dict[str, Any]:
     """MCP ``list_projects`` tool body."""
-    user = current_user.get()
+    user = await _resolve_request_user()
     if user is None:
         raise PermissionError("MCP request has no authenticated user")
 
@@ -159,26 +190,6 @@ def _tool_catalog() -> list[dict[str, str]]:
 
 def mount_engine_mcp(app: Any) -> None:
     """Mount the multi-project MCP server at /mcp (user API token auth)."""
-    from fastapi import Depends
-
-    from app.auth.deps import get_current_user
-    from app.database import get_db
-
-    @app.get("/api/mcp/info", tags=["mcp"])
-    async def mcp_info(
-        user: Any = Depends(get_current_user),
-        db: Any = Depends(get_db),
-    ) -> dict[str, Any]:
-        """Describe the mounted MCP server for the UI (endpoint/auth/projects/tools)."""
-        return {
-            "endpoint": "/mcp",
-            "multi_project": True,
-            "auth": "Bearer <用户 API Token 或登录 JWT>",
-            "auth_hint": "在右上角「生成 API Token」获取；管理员或项目成员可访问对应项目，标记为 public 的项目对所有登录用户开放。",
-            "projects": await list_knowledge_projects(db, user),
-            "tools": _tool_catalog(),
-        }
-
     mount_mcp_server(
         app,
         "/mcp",
@@ -195,3 +206,28 @@ def mount_engine_mcp(app: Any) -> None:
             }
         ],
     )
+
+    # /api/mcp/info exists on FastAPI apps only (Starlette test apps lack .get).
+    register = getattr(app, "get", None)
+    if register is None:
+        return
+
+    from fastapi import Depends
+
+    from app.auth.deps import get_current_user
+    from app.database import get_db
+
+    @register("/api/mcp/info", tags=["mcp"])
+    async def mcp_info(
+        user: Any = Depends(get_current_user),
+        db: Any = Depends(get_db),
+    ) -> dict[str, Any]:
+        """Describe the mounted MCP server for the UI (endpoint/auth/projects/tools)."""
+        return {
+            "endpoint": "/mcp",
+            "multi_project": True,
+            "auth": "Bearer <用户 API Token 或登录 JWT>",
+            "auth_hint": "在右上角「生成 API Token」获取；管理员或项目成员可访问对应项目，标记为 public 的项目对所有登录用户开放。",
+            "projects": await list_knowledge_projects(db, user),
+            "tools": _tool_catalog(),
+        }
