@@ -13,6 +13,7 @@ from app.auth.deps import (
     get_current_user,
     hash_api_token,
     hash_password,
+    require_admin,
     verify_password,
 )
 from app.auth.models import User, UserApiToken
@@ -54,6 +55,11 @@ class ApiTokenStatusResponse(BaseModel):
 
 class ApiTokenResponse(ApiTokenStatusResponse):
     api_token: str
+
+
+class PublicApiTokenResponse(BaseModel):
+    exists: bool = True
+    public_api_token: str
 
 
 @router.post("/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
@@ -121,3 +127,21 @@ async def regenerate_api_token(
         created_at=token.created_at.isoformat() if token.created_at else None,
         last_used_at=token.last_used_at.isoformat() if token.last_used_at else None,
     )
+
+
+@router.post("/api-token/public/regenerate", response_model=PublicApiTokenResponse)
+async def regenerate_public_api_token(
+    user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Admin-only scoped token: same identity, but MCP access is limited to
+    public projects (safe to hand to external Agents)."""
+    raw_token = generate_api_token()
+    token = (await db.execute(select(UserApiToken).where(UserApiToken.user_id == user.id))).scalar_one_or_none()
+    if token is None:
+        token = UserApiToken(user_id=user.id, token_hash="", public_token_hash=hash_api_token(raw_token))
+        db.add(token)
+    else:
+        token.public_token_hash = hash_api_token(raw_token)
+    await db.commit()
+    return PublicApiTokenResponse(public_api_token=raw_token)

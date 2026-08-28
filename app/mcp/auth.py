@@ -25,9 +25,15 @@ from app.database import async_session
 MCPAuthMode = Literal["runtime", "engine"]
 
 
+def _public_only_view(user: Any) -> Any:
+    """Return ``user`` tagged as public-only (attribute on the ORM instance)."""
+    setattr(user, "mcp_public_only", True)
+    return user
+
+
 async def _engine_user_from_token(raw_token: str) -> Any:
     """Resolve a User from a JWT or API token; return None if invalid."""
-    from sqlalchemy import select
+    from sqlalchemy import or_, select
 
     from app.auth.deps import get_db  # noqa: F401  (import guard)
     from app.auth.models import User, UserApiToken
@@ -44,14 +50,23 @@ async def _engine_user_from_token(raw_token: str) -> Any:
         return user
 
     async with async_session() as db:
+        token_hash = hash_api_token(raw_token)
         row = (
             await db.execute(
-                select(UserApiToken).where(UserApiToken.token_hash == hash_api_token(raw_token))
+                select(UserApiToken).where(
+                    or_(
+                        UserApiToken.token_hash == token_hash,
+                        UserApiToken.public_token_hash == token_hash,
+                    )
+                )
             )
         ).scalar_one_or_none()
         if row is None:
             return None
-        return (await db.execute(select(User).where(User.id == row.user_id))).scalar_one_or_none()
+        user = (await db.execute(select(User).where(User.id == row.user_id))).scalar_one_or_none()
+        if user is not None and row.public_token_hash == token_hash:
+            user = _public_only_view(user)
+        return user
 
 
 class BearerAuthMiddleware:

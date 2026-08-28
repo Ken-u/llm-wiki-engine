@@ -75,7 +75,13 @@ async def _is_public(db, project: Project) -> bool:
 
 
 async def _user_can_access(db, project: Project, user) -> bool:
-    """Admin OR membership OR public (Agent-side semantic: 公开的就能扫到)."""
+    """Admin OR membership OR public (Agent-side semantic: 公开的就能扫到).
+
+    Public-only tokens (admin-scoped external keys) ignore admin/membership
+    entirely: public projects only.
+    """
+    if getattr(user, "mcp_public_only", False):
+        return await _is_public(db, project)
     if user.role == "admin" or await _is_public(db, project):
         return True
     try:

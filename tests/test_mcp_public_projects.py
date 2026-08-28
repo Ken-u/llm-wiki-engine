@@ -144,3 +144,79 @@ class TestAgentVisibilitySemantic:
         assert project is not None
         assert project.knowledge_api_enabled is False
         assert await _user_can_access(visibility_db, project, _user()) is True
+
+
+class TestPublicOnlyToken:
+    """Admin-scoped public-only tokens: public projects only, nothing else."""
+
+    @pytest.mark.asyncio
+    async def test_public_only_admin_sees_only_public(self, visibility_db):
+        admin = SimpleNamespace(role="admin", id=1, mcp_public_only=True)
+        mine = await visibility_db.get(Project, "mine")
+        via_agent = await visibility_db.get(Project, "via-agent")
+        secret = await visibility_db.get(Project, "secret")
+        assert mine is not None and via_agent is not None and secret is not None
+        # member-owned project invisible despite admin role + membership
+        assert await _user_can_access(visibility_db, mine, admin) is False
+        assert await _user_can_access(visibility_db, via_agent, admin) is True
+        assert await _user_can_access(visibility_db, secret, admin) is False
+
+    @pytest.mark.asyncio
+    async def test_public_only_listing_matches_normal_public_view(self, visibility_db):
+        admin = SimpleNamespace(role="admin", id=1, mcp_public_only=True)
+        names = [p["project"] for p in await list_knowledge_projects(visibility_db, admin)]
+        assert names == ["ViaAgent"]
+
+    @pytest.mark.asyncio
+    async def test_public_only_resolve_default_skips_private(self, visibility_db):
+        admin = SimpleNamespace(role="admin", id=1, mcp_public_only=True)
+        project = await _resolve_project(visibility_db, None, admin)
+        assert project is not None
+        assert project.name == "ViaAgent"
+
+    @pytest.mark.asyncio
+    async def test_public_only_cannot_resolve_private_by_name(self, visibility_db):
+        admin = SimpleNamespace(role="admin", id=1, mcp_public_only=True)
+        assert await _resolve_project(visibility_db, "Secret", admin) is None
+
+
+async def _make_public_token_user():
+    """User resolved from a public-only token keeps the marker attribute."""
+    from app.mcp.auth import _public_only_view
+
+    user = SimpleNamespace(role="admin", id=1)
+    tagged = _public_only_view(user)
+    return tagged
+
+
+class TestEngineUserFromToken:
+    """_engine_user_from_token tags users resolved via public_token_hash."""
+
+    @pytest.mark.asyncio
+    async def test_public_token_resolves_tagged(self, tmp_path, monkeypatch):
+        engine = create_async_engine("sqlite+aiosqlite://")
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+
+        import app.mcp.auth as auth_module
+        monkeypatch.setattr(auth_module, "async_session", maker)
+
+        from hashlib import sha256
+
+        from app.auth.models import User, UserApiToken
+
+        raw = "pubtok_123"
+        async with maker() as db:
+            db.add(User(id=7, username="adm", password_hash="x", role="admin"))
+            db.add(UserApiToken(user_id=7, token_hash="normalhash", public_token_hash=sha256(raw.encode()).hexdigest()))
+            await db.commit()
+
+        user = await auth_module._engine_user_from_token(raw)
+        assert user is not None and user.id == 7
+        assert getattr(user, "mcp_public_only", False) is True
+
+        # normal token: no marker
+        user2 = await auth_module._engine_user_from_token("normal")  # not the hash; should fail
+        assert user2 is None
+        await engine.dispose()

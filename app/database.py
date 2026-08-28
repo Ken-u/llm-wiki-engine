@@ -161,6 +161,7 @@ async def _auto_migrate(conn) -> None:
         ("projects", "case_index_auto_rebuild", "BOOLEAN DEFAULT 0"),
         ("project_source_repositories", "manual_git_mode", "BOOLEAN DEFAULT 0"),
         ("project_source_repositories", "sync_enabled_before_manual", "BOOLEAN DEFAULT 0"),
+        ("user_api_tokens", "public_token_hash", "TEXT DEFAULT NULL"),
     ]
 
     for table, column, col_type in migrations:
