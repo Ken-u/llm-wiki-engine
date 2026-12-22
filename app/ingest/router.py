@@ -43,6 +43,7 @@ from app.ingest.files import (
     preferred_source_root,
     raw_source_root,
     resolve_file_statuses,
+    resolve_source_scan_dir,
     stage_source_for_ingest,
 )
 from app.ingest.models import IngestJob
@@ -178,7 +179,17 @@ async def _build_file_items(
     *,
     source_root: Path | None = None,
     source_repo: SourceRepoMetadata | None = None,
-) -> list:
+    scan_dir: Path | None = None,
+    recursive: bool = True,
+):
+    """Build file status items.
+
+    ``scan_dir`` limits the walk to that directory instead of the whole source
+    root. Combined with ``recursive=False`` it only inspects the current level,
+    which keeps directory browsing cheap on very large repositories. Identities
+    stay relative to ``source_root``, so cache keys and job matching are
+    unaffected by the narrower walk.
+    """
     if source_root is None:
         source_dir, sources = list_project_source_files(project.disk_path)
     else:
@@ -186,12 +197,17 @@ async def _build_file_items(
         if not source_dir.exists():
             sources = []
         else:
+            walk_root = scan_dir or source_dir
+            root_resolved = source_dir.resolve()
+            if recursive and walk_root.is_dir():
+                candidates = walk_root.rglob("*")
+            elif walk_root.is_dir():
+                candidates = walk_root.iterdir()
+            else:
+                candidates = ()
             sources = sorted(
-                [
-                    path for path in source_dir.rglob("*")
-                    if is_project_source_file(path, source_dir)
-                ],
-                key=lambda path: path.resolve().relative_to(source_dir.resolve()).as_posix().lower(),
+                (path for path in candidates if is_project_source_file(path, source_dir)),
+                key=lambda path: path.resolve().relative_to(root_resolved).as_posix().lower(),
             )
     cache = await load_cache(project.disk_path)
     cached_identities = set(cache.keys())
@@ -408,20 +424,37 @@ async def ingest_files(
             source_kind=source_kind,
             source_repo_id=source_repo_id,
         )
-    items = await _build_file_items(project, db, source_root=source_root, source_repo=source_repo)
-    counts = _empty_status_counts()
-    for item in items:
-        counts[item.status] = counts.get(item.status, 0) + 1
+    items = []
+    tree_directories = []
+    tree_items = []
+    scan_dir = None
     if source_kind is not None:
+        browse_root = source_root or preferred_source_root(project.disk_path)
         try:
+            scan_dir = resolve_source_scan_dir(browse_root, dir)
             tree_directories, tree_items = list_source_tree(
-                source_root or preferred_source_root(project.disk_path),
+                browse_root,
                 dir_path=dir,
                 recursive=recursive,
                 source_repo=source_repo,
             )
         except ValueError as exc:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        items = await _build_file_items(
+            project,
+            db,
+            source_root=source_root,
+            source_repo=source_repo,
+            scan_dir=scan_dir,
+            recursive=recursive,
+        )
+    else:
+        items = await _build_file_items(project, db, source_root=source_root, source_repo=source_repo)
+
+    counts = _empty_status_counts()
+    for item in items:
+        counts[item.status] = counts.get(item.status, 0) + 1
+    if source_kind is not None:
         directories = [asdict(entry) for entry in tree_directories]
         item_status = {item.source_file: item for item in items}
         items = []

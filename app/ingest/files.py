@@ -203,6 +203,28 @@ def raw_source_root(project_dir: str) -> Path:
     return Path(project_dir) / "raw" / "sources"
 
 
+def resolve_source_scan_dir(source_root: Path, dir_path: str = "") -> Path:
+    """Resolve a browse directory inside source_root, rejecting traversal."""
+    root = source_root.resolve()
+    normalized = dir_path.strip().replace("\\", "/")
+    if normalized in (".", "/"):
+        normalized = ""
+    if (
+        normalized.startswith("/")
+        or normalized.startswith("../")
+        or "/../" in normalized
+        or normalized == ".."
+    ):
+        raise ValueError(f"Invalid directory: {dir_path}")
+
+    current = (root / normalized).resolve()
+    try:
+        current.relative_to(root)
+    except ValueError:
+        raise ValueError(f"Invalid directory: {dir_path}") from None
+    return current
+
+
 def list_source_tree(
     source_root: Path,
     *,
@@ -211,17 +233,7 @@ def list_source_tree(
     source_repo: SourceRepoMetadata | None = None,
 ) -> tuple[list[SourceDirectoryEntry], list[IngestFileItem]]:
     root = source_root.resolve()
-    normalized_dir = dir_path.strip().replace("\\", "/")
-    if normalized_dir in (".", "/"):
-        normalized_dir = ""
-    if normalized_dir.startswith("/") or normalized_dir.startswith("../") or "/../" in normalized_dir:
-        raise ValueError(f"Invalid directory: {dir_path}")
-
-    current = (root / normalized_dir).resolve()
-    try:
-        current.relative_to(root)
-    except ValueError:
-        raise ValueError(f"Invalid directory: {dir_path}") from None
+    current = resolve_source_scan_dir(source_root, dir_path)
     if not current.exists():
         return [], []
     if not current.is_dir():
