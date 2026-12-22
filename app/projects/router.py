@@ -174,6 +174,10 @@ class SourceRepositoryResponse(BaseModel):
     last_sync_at: datetime | None = None
     last_sync_status: str = "idle"
     last_sync_error: str = ""
+    sync_stage: str = ""
+    sync_progress_done: int = 0
+    sync_progress_total: int = 0
+    sync_started_at: datetime | None = None
     manual_git_mode: bool = False
     auth_configured: bool = False
     created_at: datetime | None = None
@@ -281,6 +285,10 @@ def _build_source_repository_response(repo) -> SourceRepositoryResponse:
         last_sync_at=repo.last_sync_at,
         last_sync_status=repo.last_sync_status,
         last_sync_error=repo.last_sync_error,
+        sync_stage=getattr(repo, "sync_stage", "") or "",
+        sync_progress_done=getattr(repo, "sync_progress_done", 0) or 0,
+        sync_progress_total=getattr(repo, "sync_progress_total", 0) or 0,
+        sync_started_at=getattr(repo, "sync_started_at", None),
         manual_git_mode=repo.manual_git_mode,
         auth_configured=bool(repo.auth_token),
         created_at=repo.created_at,

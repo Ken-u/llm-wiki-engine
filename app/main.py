@@ -22,7 +22,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         import logging
         logging.getLogger(__name__).info("Recovered %d interrupted ingest jobs", recovered)
 
-    from app.projects.git_sync import start_sync_scheduler, stop_sync_scheduler
+    from app.projects.git_sync import reset_stale_sync_status, start_sync_scheduler, stop_sync_scheduler
+    await reset_stale_sync_status()
     start_sync_scheduler()
 
     yield

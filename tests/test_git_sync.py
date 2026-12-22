@@ -534,7 +534,7 @@ def test_sync_source_repository_uses_repo_auto_compile_setting(tmp_path, monkeyp
             enqueued.append(kwargs)
             return f"job-{len(enqueued)}"
 
-        async def fake_wait_for_jobs(job_ids):
+        async def fake_wait_for_jobs(job_ids, *, repo_id=""):
             return None
 
         async def fake_get_failed_jobs(job_ids):
@@ -760,3 +760,116 @@ def test_run_git_segments_stops_on_failure(tmp_path, monkeypatch):
     assert output["ok"] is False
     assert output["exit_code"] == 1
     assert len(calls) == 2
+
+
+def test_reset_stale_sync_status_clears_syncing_rows(tmp_path, monkeypatch):
+    """A restart must not leave the UI spinning on a stale 'syncing' marker."""
+
+    async def run():
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        from app.agents.models import Agent  # noqa: F401
+        from app.auth.models import User
+        from app.database import Base
+        from app.projects.models import Project, ProjectSourceRepository
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'stale.db'}")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        async with Session() as db:
+            db.add(User(id=1, username="owner", password_hash="x", role="user"))
+            db.add(Project(
+                id="project-1",
+                name="Project",
+                slug="project",
+                description="",
+                created_by=1,
+                last_git_sync_status="syncing",
+            ))
+            db.add(ProjectSourceRepository(
+                id="repo-1",
+                project_id="project-1",
+                key="default",
+                name="Docs",
+                repo_url="https://git.example.com/org/docs.git",
+                auth_token="secret",
+                last_sync_status="syncing",
+                sync_stage="compile",
+                sync_progress_done=3,
+                sync_progress_total=10,
+            ))
+            await db.commit()
+
+        monkeypatch.setattr(git_sync, "async_session", Session)
+        reset = await git_sync.reset_stale_sync_status()
+        assert reset == 1
+
+        async with Session() as db:
+            repo = (
+                await db.execute(select(ProjectSourceRepository).where(ProjectSourceRepository.id == "repo-1"))
+            ).scalar_one()
+            assert repo.last_sync_status == "failed"
+            assert "重启" in repo.last_sync_error
+            assert repo.sync_stage == ""
+            assert repo.sync_progress_done == 0
+            assert repo.sync_progress_total == 0
+
+            project = (
+                await db.execute(select(Project).where(Project.id == "project-1"))
+            ).scalar_one()
+            assert project.last_git_sync_status == "failed"
+
+        await engine.dispose()
+
+    import asyncio
+
+    asyncio.run(run())
+
+
+def test_report_sync_progress_persists_stage(tmp_path, monkeypatch):
+    async def run():
+        from sqlalchemy import select
+        from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+        from app.agents.models import Agent  # noqa: F401
+        from app.auth.models import User
+        from app.database import Base
+        from app.projects.models import Project, ProjectSourceRepository
+
+        engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'progress.db'}")
+        Session = async_sessionmaker(engine, expire_on_commit=False)
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+        async with Session() as db:
+            db.add(User(id=1, username="owner", password_hash="x", role="user"))
+            db.add(Project(id="project-1", name="P", slug="p", description="", created_by=1))
+            db.add(ProjectSourceRepository(
+                id="repo-1",
+                project_id="project-1",
+                key="docs",
+                name="Docs",
+                repo_url="https://git.example.com/org/docs.git",
+                auth_token="secret",
+            ))
+            await db.commit()
+
+        monkeypatch.setattr(git_sync, "async_session", Session)
+        await git_sync._report_sync_progress("repo-1", stage="scan", done=50, total=120)
+
+        async with Session() as db:
+            repo = (
+                await db.execute(select(ProjectSourceRepository).where(ProjectSourceRepository.id == "repo-1"))
+            ).scalar_one()
+            assert repo.sync_stage == "scan"
+            assert repo.sync_progress_done == 50
+            assert repo.sync_progress_total == 120
+
+        await engine.dispose()
+
+    import asyncio
+
+    asyncio.run(run())

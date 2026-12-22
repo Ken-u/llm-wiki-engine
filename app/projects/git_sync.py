@@ -595,6 +595,30 @@ def _list_source_files_under(source_root: Path) -> list[Path]:
     )
 
 
+async def _report_sync_progress(
+    repo_id: str,
+    *,
+    stage: str,
+    done: int = 0,
+    total: int = 0,
+) -> None:
+    """Persist the current sync stage so the UI can show what is happening."""
+    try:
+        async with async_session() as db:
+            await db.execute(
+                update(ProjectSourceRepository)
+                .where(ProjectSourceRepository.id == repo_id)
+                .values(
+                    sync_stage=stage,
+                    sync_progress_done=done,
+                    sync_progress_total=total,
+                )
+            )
+            await db.commit()
+    except Exception:
+        logger.debug("Failed to persist sync progress for %s", repo_id, exc_info=True)
+
+
 async def sync_source_repository(
     project_id: str,
     repo_id: str,
@@ -631,6 +655,10 @@ async def sync_source_repository(
                 error = "Git 配置不完整"
                 source_repo.last_sync_status = "failed"
                 source_repo.last_sync_error = error
+                source_repo.sync_stage = ""
+                source_repo.sync_progress_done = 0
+                source_repo.sync_progress_total = 0
+                source_repo.sync_started_at = None
                 if source_repo.key == DEFAULT_SOURCE_REPO_KEY:
                     project.last_git_sync_status = "failed"
                     project.last_git_sync_error = error
@@ -642,6 +670,10 @@ async def sync_source_repository(
 
             source_repo.last_sync_status = "syncing"
             source_repo.last_sync_error = ""
+            source_repo.sync_stage = "pull"
+            source_repo.sync_progress_done = 0
+            source_repo.sync_progress_total = 0
+            source_repo.sync_started_at = datetime.now(timezone.utc)
             if source_repo.key == DEFAULT_SOURCE_REPO_KEY:
                 project.last_git_sync_status = "syncing"
                 project.last_git_sync_error = ""
@@ -652,6 +684,7 @@ async def sync_source_repository(
 
             # Pull
             await loop.run_in_executor(None, lambda: _ensure_repo(project, source_repo))
+            await _report_sync_progress(repo_id, stage="scan")
 
             source_root = source_repo_checkout_root(project, source_repo)
             source_files = _list_source_files_under(source_root)
@@ -661,7 +694,9 @@ async def sync_source_repository(
 
             # Pre-filter: only enqueue files whose content actually changed
             changed_files = []
-            for src_file in source_files:
+            total_files = len(source_files)
+            await _report_sync_progress(repo_id, stage="scan", done=0, total=total_files)
+            for index, src_file in enumerate(source_files, start=1):
                 try:
                     content = parse_document(src_file)
                     if not content.strip():
@@ -671,6 +706,15 @@ async def sync_source_repository(
                         changed_files.append(src_file)
                 except Exception:
                     changed_files.append(src_file)
+                # Report every 50 files plus the final one to limit DB writes.
+                if index % 50 == 0 or index == total_files:
+                    await _report_sync_progress(
+                        repo_id, stage="scan", done=index, total=total_files
+                    )
+
+            await _report_sync_progress(
+                repo_id, stage="compile", done=0, total=len(changed_files)
+            )
 
             if not changed_files:
                 logger.info("All source files unchanged for project %s, skipping compile", project_id)
@@ -725,7 +769,7 @@ async def sync_source_repository(
 
             # Wait for all ingest jobs to complete
             if job_ids:
-                await _wait_for_jobs(job_ids)
+                await _wait_for_jobs(job_ids, repo_id=repo_id)
 
             # Check for failures
             failed_jobs = await _get_failed_jobs(job_ids)
@@ -741,6 +785,10 @@ async def sync_source_repository(
                         last_sync_at=now,
                         last_sync_status="success",
                         last_sync_error="",
+                        sync_stage="",
+                        sync_progress_done=0,
+                        sync_progress_total=0,
+                        sync_started_at=None,
                     )
                 )
                 if source_repo.key == DEFAULT_SOURCE_REPO_KEY:
@@ -767,6 +815,10 @@ async def sync_source_repository(
                     .values(
                         last_sync_status="failed",
                         last_sync_error=str(exc)[:500],
+                        sync_stage="",
+                        sync_progress_done=0,
+                        sync_progress_total=0,
+                        sync_started_at=None,
                     )
                 )
                 if source_repo.key == DEFAULT_SOURCE_REPO_KEY:
@@ -824,14 +876,25 @@ async def sync_project_from_git(
     await sync_source_repository(project_id, source_repo.id, triggered_by=triggered_by, source=source)
 
 
-async def _wait_for_jobs(job_ids: list[str], timeout: float = 3600) -> None:
+async def _wait_for_jobs(
+    job_ids: list[str],
+    timeout: float = 3600,
+    *,
+    repo_id: str = "",
+) -> None:
     """Poll until all ingest jobs reach a terminal state."""
     import time
     start = time.monotonic()
+    total = len(job_ids)
     while time.monotonic() - start < timeout:
         async with async_session() as db:
             stmt = select(IngestJob).where(IngestJob.id.in_(job_ids))
             jobs = list((await db.execute(stmt)).scalars().all())
+            finished = sum(1 for j in jobs if j.status in ("done", "failed"))
+            if repo_id:
+                await _report_sync_progress(
+                    repo_id, stage="compile", done=finished, total=total
+                )
             if all(j.status in ("done", "failed") for j in jobs):
                 return
         await asyncio.sleep(2)
@@ -867,6 +930,49 @@ async def _scheduled_sync_job(project_id: str, repo_id: str | None = None) -> No
             await sync_project_from_git(project_id, triggered_by=0, source="schedule")
     except Exception:
         logger.exception("Scheduled sync failed for project %s repo %s", project_id, repo_id or "default")
+
+
+async def reset_stale_sync_status() -> int:
+    """Clear ``syncing`` markers left behind by a previous process.
+
+    A sync runs inside the request handler's event loop, so any row still in
+    ``syncing`` when the server starts is stale: nothing is running anymore.
+    Without this the UI would show a permanent "同步中" spinner.
+    """
+    async with async_session() as db:
+        result = await db.execute(
+            update(ProjectSourceRepository)
+            .where(ProjectSourceRepository.last_sync_status == "syncing")
+            .values(
+                last_sync_status="failed",
+                last_sync_error="同步被服务重启中断，请重新同步",
+                sync_stage="",
+                sync_progress_done=0,
+                sync_progress_total=0,
+                sync_started_at=None,
+            )
+        )
+        await db.execute(
+            update(Project)
+            .where(Project.last_git_sync_status == "syncing")
+            .values(
+                last_git_sync_status="failed",
+                last_git_sync_error="同步被服务重启中断，请重新同步",
+            )
+        )
+        await db.execute(
+            update(Project)
+            .where(Project.last_publish_status == "syncing")
+            .values(
+                last_publish_status="failed",
+                last_publish_error="发布被服务重启中断，请重新发布",
+            )
+        )
+        await db.commit()
+    reset = int(result.rowcount or 0)
+    if reset:
+        logger.warning("Reset %d stale syncing source repositories after restart", reset)
+    return reset
 
 
 async def register_sync_jobs() -> None:
