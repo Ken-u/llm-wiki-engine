@@ -22,6 +22,27 @@ from app.projects import source_repositories as source_repo_service
 router = APIRouter(prefix="/api/projects", tags=["projects"])
 
 
+class InitialSourceRepositoryRequest(BaseModel):
+    """Source repository configured while creating the project.
+
+    Mirrors the source-repository form fields so a project can be created with
+    a Git repo in one step instead of creating it and then adding the repo.
+    """
+
+    key: str = Field(default="default", min_length=1, max_length=128)
+    name: str = ""
+    repo_url: str = ""
+    branch: str = "main"
+    username: str = ""
+    auth_token: str = ""
+    author_name: str = ""
+    author_email: str = ""
+    sync_enabled: bool = False
+    auto_compile: bool = False
+    sync_time: str = "02:00"
+    sync_now: bool = False
+
+
 class CreateProjectRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     slug: str = Field(min_length=1, max_length=128, pattern=r"^[a-z0-9][a-z0-9_-]*$")
@@ -30,6 +51,7 @@ class CreateProjectRequest(BaseModel):
     main_project_id: str | None = None
     parent_project_id: str | None = None
     source_scope: str = ""
+    source_repository: InitialSourceRepositoryRequest | None = None
 
 
 class ProjectResponse(BaseModel):
@@ -308,6 +330,20 @@ def _schedule_sync_jobs_refresh() -> None:
     asyncio.create_task(register_sync_jobs())
 
 
+def _schedule_source_repository_sync(project_id: str, repo_id: str, user_id: int) -> None:
+    """Kick off a manual sync right after the project's repository is created."""
+    import asyncio
+
+    from app.projects.git_sync import _get_sync_lock, sync_source_repository
+
+    lock = _get_sync_lock(f"{project_id}:{repo_id}")
+    if lock.locked():
+        return
+    asyncio.create_task(
+        sync_source_repository(project_id, repo_id, triggered_by=user_id, source="manual")
+    )
+
+
 @router.post("", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
 async def create_project(
     body: CreateProjectRequest,
@@ -334,6 +370,29 @@ async def create_project(
         ).scalar_one_or_none()
         if parent is not None:
             await sync_aggregate_agent(db, parent, user_id=user.id)
+
+    initial = body.source_repository
+    if initial is not None and initial.repo_url.strip() and not body.parent_project_id:
+        repo = await source_repo_service.create_source_repository(
+            db,
+            proj,
+            key=initial.key,
+            name=initial.name.strip() or source_repo_service.infer_repo_name(initial.repo_url),
+            repo_url=initial.repo_url.strip(),
+            branch=initial.branch.strip() or "main",
+            username=initial.username.strip(),
+            auth_token=initial.auth_token.strip(),
+            author_name=initial.author_name.strip(),
+            author_email=initial.author_email.strip(),
+            sync_enabled=initial.sync_enabled,
+            auto_compile=initial.auto_compile,
+            sync_time=initial.sync_time.strip() or "02:00",
+        )
+        if initial.sync_enabled:
+            _schedule_sync_jobs_refresh()
+        if initial.sync_now:
+            _schedule_source_repository_sync(proj.id, repo.id, user.id)
+
     return await _build_project_response(db, proj)
 
 

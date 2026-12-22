@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import HTTPException, status
-from sqlalchemy import or_, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataclasses import dataclass
@@ -341,6 +341,10 @@ async def resolve_case_library_project(
 async def delete_project(db: AsyncSession, project: Project) -> None:
     import shutil
 
+    from app.agents.models import AgentProject
+    from app.ingest.models import IngestJob
+    from app.projects.models import ProjectSourceRepository
+
     # SQLite foreign keys are not enabled, so cascade deletes must be explicit:
     # remove sub-projects (rows + their own disk directories) first.
     children = list(
@@ -348,11 +352,22 @@ async def delete_project(db: AsyncSession, project: Project) -> None:
             await db.execute(select(Project).where(Project.parent_project_id == project.id))
         ).scalars().all()
     )
+    removed_ids = [project.id]
     for child in children:
         child_disk = Path(child.disk_path)
         if child_disk.exists():
             shutil.rmtree(child_disk, ignore_errors=True)
         await db.delete(child)
+        removed_ids.append(child.id)
+
+    # Rows that reference a project without a DB-level cascade. Leaving them
+    # behind breaks source-repository keys and pollutes the ingest history.
+    await db.execute(
+        delete(ProjectSourceRepository).where(ProjectSourceRepository.project_id.in_(removed_ids))
+    )
+    await db.execute(delete(ProjectMember).where(ProjectMember.project_id.in_(removed_ids)))
+    await db.execute(delete(AgentProject).where(AgentProject.project_id.in_(removed_ids)))
+    await db.execute(delete(IngestJob).where(IngestJob.project_id.in_(removed_ids)))
 
     disk = Path(project.disk_path)
     if disk.exists():
