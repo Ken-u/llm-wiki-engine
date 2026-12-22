@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -26,6 +28,8 @@ class CreateProjectRequest(BaseModel):
     description: str = ""
     as_case_library: bool = False
     main_project_id: str | None = None
+    parent_project_id: str | None = None
+    source_scope: str = ""
 
 
 class ProjectResponse(BaseModel):
@@ -63,6 +67,10 @@ class ProjectResponse(BaseModel):
     ingest_paused: bool = False
     project_type: str = "knowledge_base"
     case_index_auto_rebuild: bool = False
+    parent_project_id: str | None = None
+    source_scope: str = ""
+    aggregate_agent_id: str | None = None
+    sub_project_count: int = 0
 
     class Config:
         from_attributes = True
@@ -185,6 +193,13 @@ async def _build_project_response(db: AsyncSession, proj: Project) -> ProjectRes
             select(Project.name).where(Project.id == proj.ticket_project_id)
         )).scalar_one_or_none()
         ticket_name = ticket
+    sub_project_count = len(
+        (
+            await db.execute(
+                select(Project.id).where(Project.parent_project_id == proj.id)
+            )
+        ).scalars().all()
+    )
     return ProjectResponse(
         id=proj.id,
         name=proj.name,
@@ -220,6 +235,10 @@ async def _build_project_response(db: AsyncSession, proj: Project) -> ProjectRes
         ingest_paused=proj.ingest_paused,
         project_type=proj.project_type,
         case_index_auto_rebuild=proj.case_index_auto_rebuild,
+        parent_project_id=proj.parent_project_id,
+        source_scope=proj.source_scope or "",
+        aggregate_agent_id=proj.aggregate_agent_id,
+        sub_project_count=sub_project_count,
     )
 
 
@@ -303,7 +322,18 @@ async def create_project(
         user=user,
         as_case_library=body.as_case_library,
         case_library_main_project_id=body.main_project_id if body.as_case_library else None,
+        parent_project_id=body.parent_project_id,
+        source_scope=body.source_scope,
     )
+    if body.parent_project_id:
+        # Keep the parent's aggregate agent in sync with the new sub-project.
+        from app.projects.aggregate import sync_aggregate_agent
+
+        parent = (
+            await db.execute(select(Project).where(Project.id == body.parent_project_id))
+        ).scalar_one_or_none()
+        if parent is not None:
+            await sync_aggregate_agent(db, parent, user_id=user.id)
     return await _build_project_response(db, proj)
 
 
@@ -720,3 +750,271 @@ async def get_git_publish_status(
         "last_publish_status": proj.last_publish_status,
         "last_publish_error": proj.last_publish_error,
     }
+
+
+# ── Sub-projects (module split) ────────────────────────────────────────────
+
+
+class ModuleCandidateResponse(BaseModel):
+    scope: str
+    name: str
+    md_count: int
+    depth: int
+
+
+class ModuleCandidatesResponse(BaseModel):
+    candidates: list[ModuleCandidateResponse]
+    uncovered: list[ModuleCandidateResponse]
+    total_markdown: int
+    threshold: int
+    floor: int
+
+
+class SubProjectBulkItem(BaseModel):
+    scope: str = Field(min_length=1, max_length=512)
+    name: str = Field(min_length=1, max_length=128)
+
+
+class SubProjectBulkRequest(BaseModel):
+    modules: list[SubProjectBulkItem] = Field(min_length=1)
+
+
+class SubProjectBulkResponse(BaseModel):
+    created: list[ProjectResponse]
+    skipped: list[str]
+    aggregate_agent_id: str | None = None
+
+
+async def _parent_source_root(db: AsyncSession, project: Project) -> Path:
+    """Checkout root used to compute module candidates for ``project``."""
+    repos = await source_repo_service.list_source_repositories(db, project)
+    if not repos:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "No source repository configured")
+    return await source_repo_service.project_source_root(db, project, repos[0])
+
+
+@router.get("/{project_id}/module-candidates", response_model=ModuleCandidatesResponse)
+async def get_module_candidates(
+    project_id: str,
+    threshold: int | None = Query(default=None, ge=1),
+    floor: int | None = Query(default=None, ge=1),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Propose directory scopes that can become sub-projects."""
+    from app.config import get_config
+    from app.projects.module_split import count_markdown, propose_modules, uncovered_modules
+
+    await service.check_membership(db, project_id, user)
+    proj = await service.get_project_or_404(db, project_id)
+    if proj.parent_project_id:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "Sub-projects cannot be split further"
+        )
+
+    cfg = get_config().ingest
+    th = threshold or cfg.module_split_threshold
+    fl = floor or cfg.module_split_floor
+
+    root = await _parent_source_root(db, proj)
+    if not root.is_dir():
+        raise HTTPException(status.HTTP_409_CONFLICT, "Source repository is not checked out yet")
+
+    candidates = propose_modules(root, threshold=th, floor=fl)
+    existing_scopes = {
+        p.source_scope
+        for p in (
+            await db.execute(select(Project).where(Project.parent_project_id == proj.id))
+        ).scalars().all()
+    }
+    # "Uncovered" = what the parent project still compiles after the proposed
+    # modules are created (existing sub-project scopes count as covered too).
+    covered_scopes = sorted(existing_scopes | {c.scope for c in candidates})
+    uncovered = uncovered_modules(root, covered_scopes, floor=1)
+
+    return ModuleCandidatesResponse(
+        candidates=[ModuleCandidateResponse(**c.as_dict()) for c in candidates],
+        uncovered=[ModuleCandidateResponse(**u.as_dict()) for u in uncovered],
+        total_markdown=count_markdown(root),
+        threshold=th,
+        floor=fl,
+    )
+
+
+@router.post(
+    "/{project_id}/sub-projects/bulk",
+    response_model=SubProjectBulkResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_sub_projects_bulk(
+    project_id: str,
+    body: SubProjectBulkRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Create several sub-projects at once. Existing scopes are skipped."""
+    from app.projects.aggregate import sync_aggregate_agent
+    from app.projects.module_split import normalize_scope
+
+    await service.check_membership(db, project_id, user, require="owner")
+    parent = await service.get_project_or_404(db, project_id)
+    if parent.parent_project_id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Nested sub-projects are not supported")
+
+    existing = {
+        p.source_scope: p
+        for p in (
+            await db.execute(select(Project).where(Project.parent_project_id == parent.id))
+        ).scalars().all()
+    }
+
+    created: list[Project] = []
+    skipped: list[str] = []
+    for item in body.modules:
+        try:
+            scope = normalize_scope(item.scope)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        if not scope:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "scope is required")
+        if scope in existing:
+            skipped.append(scope)
+            continue
+
+        base_slug = re.sub(r"[^a-z0-9]+", "-", f"{parent.slug}-{scope}".lower()).strip("-")
+        slug = base_slug[:110]
+        suffix = 2
+        while (
+            await db.execute(select(Project.id).where(Project.slug == slug))
+        ).scalar_one_or_none():
+            slug = f"{base_slug[:106]}-{suffix}"
+            suffix += 1
+
+        child = await service.create_project(
+            db,
+            name=item.name,
+            slug=slug,
+            description=f"{parent.name} / {scope}",
+            user=user,
+            parent_project_id=parent.id,
+            source_scope=scope,
+        )
+        created.append(child)
+        existing[scope] = child
+
+    agent = await sync_aggregate_agent(db, parent, user_id=user.id)
+    return SubProjectBulkResponse(
+        created=[await _build_project_response(db, p) for p in created],
+        skipped=skipped,
+        aggregate_agent_id=agent.id if agent else None,
+    )
+
+
+@router.post("/{project_id}/aggregate-agent")
+async def rebuild_aggregate_agent(
+    project_id: str,
+    recreate: bool = Query(default=False),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Create/refresh the parent project's aggregate Agent."""
+    from app.projects.aggregate import sync_aggregate_agent
+
+    await service.check_membership(db, project_id, user, require="owner")
+    proj = await service.get_project_or_404(db, project_id)
+    agent = await sync_aggregate_agent(db, proj, user_id=user.id, recreate=recreate)
+    if agent is None:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "Project has no sub-projects to aggregate"
+        )
+    return {"aggregate_agent_id": agent.id, "name": agent.name}
+
+
+@router.get("/{project_id}/sub-projects", response_model=list[ProjectResponse])
+async def list_sub_projects(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await service.check_membership(db, project_id, user)
+    proj = await service.get_project_or_404(db, project_id)
+    children = await source_repo_service.list_sub_projects(db, proj)
+    return [await _build_project_response(db, child) for child in children]
+
+
+@router.post("/{project_id}/sub-projects/pause")
+async def pause_sub_projects(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.ingest.queue import ingest_queue
+
+    await service.check_membership(db, project_id, user, require="owner")
+    proj = await service.get_project_or_404(db, project_id)
+    children = await source_repo_service.list_sub_projects(db, proj)
+    results = []
+    for child in children:
+        results.append({"project_id": child.id, **(await ingest_queue.pause_project(child.id))})
+    return {"paused": results}
+
+
+@router.post("/{project_id}/sub-projects/resume")
+async def resume_sub_projects(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    from app.ingest.queue import ingest_queue
+
+    await service.check_membership(db, project_id, user, require="owner")
+    proj = await service.get_project_or_404(db, project_id)
+    children = await source_repo_service.list_sub_projects(db, proj)
+    results = []
+    for child in children:
+        results.append(
+            {"project_id": child.id, "scheduled": await ingest_queue.resume_project(child.id, child.disk_path)}
+        )
+    return {"resumed": results}
+
+
+@router.post("/{project_id}/sub-projects/compile-all", status_code=status.HTTP_202_ACCEPTED)
+async def compile_all_sub_projects(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Enqueue every uncompiled/updated/failed file of every sub-project."""
+    from app.ingest.enqueue_service import execute_ingest_enqueue
+    from app.ingest.router import EnqueueFilesRequest
+
+    await service.check_membership(db, project_id, user, require="owner")
+    proj = await service.get_project_or_404(db, project_id)
+    children = await source_repo_service.list_sub_projects(db, proj)
+    if not children:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Project has no sub-projects")
+
+    results = []
+    for child in children:
+        repos = await source_repo_service.list_source_repositories(db, child)
+        if not repos:
+            results.append({"project_id": child.id, "enqueued": 0, "error": "no source repository"})
+            continue
+        repo = repos[0]
+        try:
+            body = EnqueueFilesRequest(
+                source_kind="remote",
+                source_repo_id=repo.id,
+                all=True,
+                status="not_queued",
+            )
+            outcome = await execute_ingest_enqueue(child.id, body, user.id, db=db)
+            results.append({
+                "project_id": child.id,
+                "enqueued": outcome.get("count", 0),
+            })
+        except HTTPException as exc:
+            results.append({"project_id": child.id, "enqueued": 0, "error": str(exc.detail)[:300]})
+        except Exception as exc:  # noqa: BLE001
+            results.append({"project_id": child.id, "enqueued": 0, "error": str(exc)[:300]})
+    return {"results": results}

@@ -162,6 +162,9 @@ async def _auto_migrate(conn) -> None:
         ("project_source_repositories", "manual_git_mode", "BOOLEAN DEFAULT 0"),
         ("project_source_repositories", "sync_enabled_before_manual", "BOOLEAN DEFAULT 0"),
         ("user_api_tokens", "public_token_hash", "TEXT DEFAULT NULL"),
+        ("projects", "parent_project_id", "TEXT DEFAULT NULL"),
+        ("projects", "source_scope", "TEXT DEFAULT ''"),
+        ("projects", "aggregate_agent_id", "TEXT DEFAULT NULL"),
     ]
 
     for table, column, col_type in migrations:
@@ -174,6 +177,10 @@ async def _auto_migrate(conn) -> None:
             logger.info("Migrated: added %s.%s", table, column)
         except Exception:
             pass  # column already exists
+
+    await conn.execute(sqlalchemy.text(
+        "CREATE INDEX IF NOT EXISTS ix_projects_parent_project_id ON projects(parent_project_id)"
+    ))
 
     await conn.execute(sqlalchemy.text("""
         CREATE TABLE IF NOT EXISTS project_source_repositories (

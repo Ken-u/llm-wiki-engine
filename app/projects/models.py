@@ -65,6 +65,15 @@ class Project(Base):
     case_index_auto_rebuild: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default="0"
     )
+    # Sub-project support: a child project inherits its parent's source
+    # repositories and only compiles ``source_scope`` inside that checkout.
+    parent_project_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, default=None, index=True
+    )
+    source_scope: Mapped[str] = mapped_column(String(512), default="", server_default="")
+    aggregate_agent_id: Mapped[str | None] = mapped_column(
+        String(36), nullable=True, default=None
+    )
 
     @property
     def disk_path(self) -> str:

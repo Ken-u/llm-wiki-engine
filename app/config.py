@@ -101,6 +101,14 @@ class FeedbackConfig(BaseModel):
     dedup_window_minutes: int = 60
 
 
+class IngestConfig(BaseModel):
+    """Ingest queue and module-splitting defaults."""
+
+    max_concurrent_jobs: int = 4
+    module_split_threshold: int = 100
+    module_split_floor: int = 5
+
+
 class AppConfig(BaseModel):
     server: ServerConfig = Field(default_factory=ServerConfig)
     auth: AuthConfig = Field(default_factory=AuthConfig)
@@ -108,6 +116,7 @@ class AppConfig(BaseModel):
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     search: SearchConfig = Field(default_factory=SearchConfig)
     feedback: FeedbackConfig = Field(default_factory=FeedbackConfig)
+    ingest: IngestConfig = Field(default_factory=IngestConfig)
 
 
 class Settings(BaseSettings):
@@ -149,6 +158,18 @@ def _load_yaml(path: str | None = None) -> dict[str, Any]:
         data.setdefault("auth", {})["jwt_secret"] = os.environ["JWT_SECRET"]
     if os.environ.get("PROJECTS_DIR"):
         data.setdefault("server", {})["projects_dir"] = os.environ["PROJECTS_DIR"]
+    if os.environ.get("INGEST_MAX_CONCURRENT_JOBS"):
+        data.setdefault("ingest", {})["max_concurrent_jobs"] = int(
+            os.environ["INGEST_MAX_CONCURRENT_JOBS"]
+        )
+    if os.environ.get("INGEST_MODULE_SPLIT_THRESHOLD"):
+        data.setdefault("ingest", {})["module_split_threshold"] = int(
+            os.environ["INGEST_MODULE_SPLIT_THRESHOLD"]
+        )
+    if os.environ.get("INGEST_MODULE_SPLIT_FLOOR"):
+        data.setdefault("ingest", {})["module_split_floor"] = int(
+            os.environ["INGEST_MODULE_SPLIT_FLOOR"]
+        )
 
     return data
 

@@ -151,12 +151,21 @@ async def chat(
             await _save_conversations(project.disk_path, convs)
 
         try:
+            # A parent project split into sub-projects answers across all of
+            # them, using its aggregate agent's prompt when configured.
+            from app.projects.aggregate import get_aggregate_agent, query_projects
+
+            query_project_list = await query_projects(db, project)
+            chat_system_prompt = ""
+            aggregate_agent = await get_aggregate_agent(db, project)
+            if aggregate_agent is not None:
+                chat_system_prompt = aggregate_agent.system_prompt or ""
             async for event in agent_service.agent_toolcall_chat(
                 db,
-                [project],
+                query_project_list,
                 body.message,
                 llm_history,
-                "",
+                chat_system_prompt,
                 should_cancel=should_cancel,
                 use_fast_model=body.use_fast_model,
             ):

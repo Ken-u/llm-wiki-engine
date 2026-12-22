@@ -169,7 +169,11 @@ async def _resolve_source_context(
         if not source_repo_id:
             raise HTTPException(status.HTTP_400_BAD_REQUEST, "source_repo_id is required for remote source files")
         repo = await source_repo_service.get_source_repository_or_404(db, project, source_repo_id)
-        return source_repo_service.source_repo_checkout_root(project, repo), _repo_metadata(repo)
+        try:
+            root = await source_repo_service.project_source_root(db, project, repo)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        return root, _repo_metadata(repo)
     return preferred_source_root(project.disk_path), None
 
 

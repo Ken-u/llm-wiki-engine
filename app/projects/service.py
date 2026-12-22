@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import HTTPException, status
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from dataclasses import dataclass
@@ -49,10 +49,46 @@ async def create_project(
     user: User,
     as_case_library: bool = False,
     case_library_main_project_id: str | None = None,
+    parent_project_id: str | None = None,
+    source_scope: str = "",
 ) -> Project:
     exists = (await db.execute(select(Project).where(Project.slug == slug))).scalar_one_or_none()
     if exists:
         raise HTTPException(status.HTTP_409_CONFLICT, "Slug already taken")
+
+    parent_project: Project | None = None
+    normalized_scope = ""
+    if parent_project_id:
+        await check_membership(db, parent_project_id, user, require="owner")
+        parent_project = (
+            await db.execute(select(Project).where(Project.id == parent_project_id))
+        ).scalar_one_or_none()
+        if parent_project is None:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Parent project not found")
+        if parent_project.parent_project_id:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST, "Nested sub-projects are not supported"
+            )
+        from app.projects.module_split import normalize_scope
+
+        try:
+            normalized_scope = normalize_scope(source_scope)
+        except ValueError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from None
+        if not normalized_scope:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "source_scope is required for sub-projects")
+        duplicate = (
+            await db.execute(
+                select(Project).where(
+                    Project.parent_project_id == parent_project_id,
+                    Project.source_scope == normalized_scope,
+                )
+            )
+        ).scalar_one_or_none()
+        if duplicate is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "A sub-project already covers this scope"
+            )
 
     main_project: Project | None = None
     if case_library_main_project_id:
@@ -91,6 +127,8 @@ async def create_project(
         _disk_path="",
         created_by=user.id,
         project_type=project_type,
+        parent_project_id=parent_project_id,
+        source_scope=normalized_scope,
     )
     db.add(proj)
     member = ProjectMember(project_id=project_id, user_id=user.id, role="owner")
@@ -106,10 +144,22 @@ async def list_user_projects(db: AsyncSession, user: User) -> list[Project]:
     if user.role == "admin":
         stmt = select(Project).order_by(Project.created_at.desc())
     else:
+        visible_parents = (
+            select(ProjectMember.project_id)
+            .where(ProjectMember.user_id == user.id)
+            .scalar_subquery()
+        )
         stmt = (
             select(Project)
-            .join(ProjectMember, Project.id == ProjectMember.project_id)
-            .where(ProjectMember.user_id == user.id)
+            .where(
+                or_(
+                    Project.id.in_(
+                        select(ProjectMember.project_id).where(ProjectMember.user_id == user.id)
+                    ),
+                    # Sub-projects are visible through their parent's membership.
+                    Project.parent_project_id.in_(visible_parents),
+                )
+            )
             .order_by(Project.created_at.desc())
         )
     return list((await db.execute(stmt)).scalars().all())
@@ -131,6 +181,27 @@ async def check_membership(db: AsyncSession, project_id: str, user: User, *, req
         ProjectMember.user_id == user.id,
     )
     member = (await db.execute(stmt)).scalar_one_or_none()
+    if member is None:
+        # Sub-projects inherit their parent's membership.
+        parent_id = (
+            await db.execute(select(Project.parent_project_id).where(Project.id == project_id))
+        ).scalar_one_or_none()
+        if parent_id:
+            parent_member = (
+                await db.execute(
+                    select(ProjectMember).where(
+                        ProjectMember.project_id == parent_id,
+                        ProjectMember.user_id == user.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if parent_member is not None:
+                # Report the sub-project's id while borrowing the parent role.
+                member = ProjectMember(
+                    project_id=project_id,
+                    user_id=user.id,
+                    role=parent_member.role,
+                )
     if member is None:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Not a project member")
     if require and member.role != require and member.role != "owner":
@@ -270,6 +341,19 @@ async def resolve_case_library_project(
 async def delete_project(db: AsyncSession, project: Project) -> None:
     import shutil
 
+    # SQLite foreign keys are not enabled, so cascade deletes must be explicit:
+    # remove sub-projects (rows + their own disk directories) first.
+    children = list(
+        (
+            await db.execute(select(Project).where(Project.parent_project_id == project.id))
+        ).scalars().all()
+    )
+    for child in children:
+        child_disk = Path(child.disk_path)
+        if child_disk.exists():
+            shutil.rmtree(child_disk, ignore_errors=True)
+        await db.delete(child)
+
     disk = Path(project.disk_path)
     if disk.exists():
         shutil.rmtree(disk, ignore_errors=True)
@@ -277,6 +361,11 @@ async def delete_project(db: AsyncSession, project: Project) -> None:
         update(Project)
         .where(Project.ticket_project_id == project.id)
         .values(ticket_project_id=None)
+    )
+    await db.execute(
+        update(Project)
+        .where(Project.parent_project_id == project.id)
+        .values(parent_project_id=None)
     )
     await db.delete(project)
     await db.commit()

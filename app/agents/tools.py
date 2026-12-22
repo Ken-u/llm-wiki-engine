@@ -60,11 +60,12 @@ def get_tool_definitions(ctx: ToolContext) -> list[dict]:
             "type": "function",
             "function": {
                 "name": "read_wiki_page",
-                "description": "读取主知识库 wiki 页面全文。仅当历史中未包含该页内容且 search 摘要不足时使用，勿重复读取已在对话中出现过的页面。",
+                "description": "读取主知识库 wiki 页面全文。仅当历史中未包含该页内容且 search 摘要不足时使用，勿重复读取已在对话中出现过的页面。多项目环境下若存在同名页面，需传 project 指定模块。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string", "description": "页面路径，如 wiki/concepts/gms.md"},
+                        "project": {"type": "string", "description": "可选。项目（模块）名称，用于在多个同名页面中指定来源，取值来自 search_wiki 返回的 project_name。"},
                     },
                     "required": ["path"],
                 },
@@ -310,18 +311,51 @@ async def execute_tool(name: str, arguments: dict, ctx: ToolContext) -> dict:
         query = arguments.get("query", "")
         limit = min(arguments.get("limit", 5), 10)
         all_results: list[dict] = []
+        projects_used: list[dict] = []
+        multi = len(ctx.main_projects) > 1
         for proj in ctx.main_projects:
             r = await _do_search(proj, query, limit, "wiki")
-            all_results.extend(r["results"])
+            if r["results"]:
+                projects_used.append({"project_id": proj.id, "project_name": proj.name})
+            for item in r["results"]:
+                if multi:
+                    # Results repeat page ids across modules, so mark the source.
+                    item = {**item, "project_id": proj.id, "project_name": proj.name}
+                all_results.append(item)
         all_results.sort(key=lambda x: -x.get("score", 0))
-        return {"source_type": "wiki", "results": all_results[:limit]}
+        payload: dict[str, Any] = {"source_type": "wiki", "results": all_results[:limit]}
+        if multi:
+            payload["projects"] = projects_used
+        return payload
 
     if name == "read_wiki_page":
         page_path = arguments.get("path", "")
-        for proj in ctx.main_projects:
-            full = Path(proj.disk_path) / page_path
-            if full.exists():
-                return await _do_read(proj, page_path, "wiki")
+        requested_project = (arguments.get("project") or "").strip()
+        candidates = list(ctx.main_projects)
+        if requested_project:
+            candidates = [
+                proj
+                for proj in candidates
+                if proj.name == requested_project or proj.id == requested_project
+            ]
+            if not candidates:
+                return {
+                    "error": "project_not_found",
+                    "message": f"未找到项目: {requested_project}",
+                    "candidates": [p.name for p in ctx.main_projects],
+                }
+        matches = [
+            proj for proj in candidates if (Path(proj.disk_path) / page_path).exists()
+        ]
+        if len(matches) == 1:
+            return await _do_read(matches[0], page_path, "wiki")
+        if len(matches) > 1:
+            return {
+                "error": "ambiguous",
+                "message": "多个模块下存在同名页面，请通过 project 参数指定模块后重试。",
+                "path": page_path,
+                "candidates": [proj.name for proj in matches],
+            }
         return {"error": f"Page not found: {page_path}"}
 
     if name == "get_wiki_index":

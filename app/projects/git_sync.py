@@ -360,6 +360,28 @@ def _commit_and_publish(project: Project) -> bool:
     return True
 
 
+def subproject_for_identity(
+    sub_projects: list[Project], identity: str
+) -> Project | None:
+    """Longest-prefix match of a repo-relative path against sub-project scopes.
+
+    ``identity`` is repo-relative (``Dept2/sdk/a.md``). A scope ``Dept2`` must
+    not match ``Dept20/x.md``, hence the separator check in ``scope_covers``.
+    """
+    from app.projects.module_split import scope_covers
+
+    best: Project | None = None
+    best_len = -1
+    for child in sub_projects:
+        scope = (child.source_scope or "").strip().strip("/")
+        if not scope:
+            continue
+        if scope_covers(scope, identity) and len(scope) > best_len:
+            best = child
+            best_len = len(scope)
+    return best
+
+
 def _should_auto_enqueue_compile(project: Project, source_repo: ProjectSourceRepository | None = None) -> bool:
     auto_compile = (
         source_repo.auto_compile
@@ -669,10 +691,33 @@ async def sync_source_repository(
             elif not _should_auto_enqueue_compile(project, source_repo):
                 logger.info("Auto compile disabled for project %s, skipping automatic enqueue", project_id)
             else:
+                # Files inside a sub-project's scope are compiled by that
+                # sub-project; the rest stays with the parent project.
+                async with async_session() as dispatcher_db:
+                    sub_projects = list(
+                        (
+                            await dispatcher_db.execute(
+                                select(Project).where(Project.parent_project_id == project_id)
+                            )
+                        ).scalars().all()
+                    )
                 for src_file in changed_files:
+                    target_project_id = project_id
+                    target_project_dir = project.disk_path
+                    if sub_projects:
+                        try:
+                            identity = src_file.resolve().relative_to(
+                                source_root.resolve()
+                            ).as_posix()
+                        except ValueError:
+                            identity = src_file.name
+                        child = subproject_for_identity(sub_projects, identity)
+                        if child is not None:
+                            target_project_id = child.id
+                            target_project_dir = child.disk_path
                     job_id = await ingest_queue.enqueue(
-                        project_id=project_id,
-                        project_dir=project.disk_path,
+                        project_id=target_project_id,
+                        project_dir=target_project_dir,
                         source_path=str(src_file),
                         user_id=triggered_by,
                     )

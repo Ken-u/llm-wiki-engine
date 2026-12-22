@@ -46,6 +46,65 @@ def legacy_source_repo_checkout_root(project: Project) -> Path:
     return Path(project.disk_path) / ".llm-wiki" / "source-repo"
 
 
+def is_sub_project(project: Project) -> bool:
+    """True when ``project`` is a child project scoped into its parent's repo."""
+    return bool(getattr(project, "parent_project_id", None))
+
+
+async def resolve_parent_project(db: AsyncSession, project: Project) -> Project | None:
+    """Load the parent project of a sub-project (None for top-level projects)."""
+    parent_id = getattr(project, "parent_project_id", None)
+    if not parent_id:
+        return None
+    parent = (
+        await db.execute(select(Project).where(Project.id == parent_id))
+    ).scalar_one_or_none()
+    return parent
+
+
+async def list_sub_projects(db: AsyncSession, project: Project) -> list[Project]:
+    """Child projects of a top-level project, oldest first."""
+    stmt = (
+        select(Project)
+        .where(Project.parent_project_id == project.id)
+        .order_by(Project.created_at.asc(), Project.name.asc())
+    )
+    return list((await db.execute(stmt)).scalars().all())
+
+
+async def project_source_root(
+    db: AsyncSession,
+    project: Project,
+    repo: ProjectSourceRepository,
+) -> Path:
+    """Checkout root to use for ``project`` + ``repo``.
+
+    Top-level projects use the checkout root directly. Sub-projects reuse their
+    parent's checkout (the repository is cloned only once) narrowed by
+    ``source_scope``.
+    """
+    parent = await resolve_parent_project(db, project)
+    if parent is None:
+        return source_repo_checkout_root(project, repo)
+
+    from app.projects.module_split import resolve_scope_dir
+
+    parent_root = source_repo_checkout_root(parent, repo)
+    scope = getattr(project, "source_scope", "") or ""
+    return resolve_scope_dir(parent_root, scope)
+
+
+async def inherited_source_repositories(
+    db: AsyncSession,
+    project: Project,
+) -> list[ProjectSourceRepository]:
+    """Source repositories available to a sub-project via its parent."""
+    parent = await resolve_parent_project(db, project)
+    if parent is None:
+        return []
+    return await list_source_repositories(db, parent)
+
+
 async def list_source_repositories(
     db: AsyncSession,
     project: Project,
@@ -61,6 +120,9 @@ async def list_source_repositories(
     )
     if repos:
         return repos
+    if is_sub_project(project):
+        # Sub-projects never own repositories: they reuse the parent's ones.
+        return await inherited_source_repositories(db, project)
     if not (project.git_repo_url or "").strip():
         return []
     return [await create_default_source_repository(db, project)]
@@ -229,4 +291,20 @@ async def get_source_repository_or_404(
     ).scalar_one_or_none()
     if repo is not None:
         return repo
+
+    # Sub-projects inherit their parent's repositories, so a parent repo id is
+    # valid here as well.
+    parent = await resolve_parent_project(db, project)
+    if parent is not None:
+        repo = (
+            await db.execute(
+                select(ProjectSourceRepository).where(
+                    ProjectSourceRepository.project_id == parent.id,
+                    ProjectSourceRepository.id == repo_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if repo is not None:
+            return repo
+
     raise HTTPException(status.HTTP_404_NOT_FOUND, "Source repository not found")

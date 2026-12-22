@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +19,7 @@ from app.index_tasks import (
     has_active_index_task,
     set_index_task,
 )
+from app.projects.models import Project
 from app.projects.service import check_membership, get_project_or_404
 from app.search.bm25 import search_bm25
 from app.search.fusion import FusedResult, rrf_fusion
@@ -37,6 +40,8 @@ class SearchResultItem(BaseModel):
     score: float
     snippet: str
     sources: list[str]
+    project_id: str | None = None
+    project_name: str | None = None
 
 
 class SearchResponse(BaseModel):
@@ -84,16 +89,32 @@ async def search(
     await check_membership(db, project_id, user)
     project = await get_project_or_404(db, project_id)
 
+    from app.projects.aggregate import query_projects
+
+    # A parent project split into sub-projects searches across all of them.
+    search_projects = await query_projects(db, project)
+    multi = len(search_projects) > 1
+
     kw_results = []
     vec_results = []
+    # Remember which project each hit came from (paths repeat across modules).
+    hit_owner: dict[str, Project] = {}
 
-    if body.mode in ("hybrid", "keyword"):
-        kw_results = search_bm25(project.disk_path, body.query, top_k=body.top_k * 2)
+    for target in search_projects:
+        if body.mode in ("hybrid", "keyword"):
+            kw = search_bm25(target.disk_path, body.query, top_k=body.top_k * 2)
+            if multi:
+                for r in kw:
+                    hit_owner.setdefault(f"{target.id}:{r.path}", target)
+            kw_results.extend(kw)
+        if body.mode in ("hybrid", "vector"):
+            from app.search.vector import search_vector
 
-    if body.mode in ("hybrid", "vector"):
-        from app.search.vector import search_vector
-
-        vec_results = await search_vector(project.disk_path, body.query, top_k=body.top_k * 2)
+            vec = await search_vector(target.disk_path, body.query, top_k=body.top_k * 2)
+            if multi:
+                for r in vec:
+                    hit_owner.setdefault(f"{target.id}:{r.path}", target)
+            vec_results.extend(vec)
 
     if body.mode == "keyword":
         fused = [
@@ -114,8 +135,30 @@ async def search(
     else:
         fused = rrf_fusion(kw_results, vec_results, body.query)[:body.top_k]
 
+    def _owner_of(fused_item: FusedResult) -> Project | None:
+        if not multi:
+            return None
+        for target in search_projects:
+            key = f"{target.id}:{fused_item.path}"
+            if key in hit_owner:
+                return hit_owner[key]
+        # Fall back to the project whose wiki actually contains the page.
+        for target in search_projects:
+            if (Path(target.disk_path) / fused_item.path).exists():
+                return target
+        return None
+
+    items: list[SearchResultItem] = []
+    for f in fused:
+        owner = _owner_of(f)
+        item = SearchResultItem(**f.__dict__)
+        if owner is not None:
+            item.project_id = owner.id
+            item.project_name = owner.name
+        items.append(item)
+
     return SearchResponse(
-        results=[SearchResultItem(**f.__dict__) for f in fused],
+        results=items,
         mode=body.mode,
         keyword_hits=len(kw_results),
         vector_hits=len(vec_results),

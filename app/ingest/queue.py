@@ -32,6 +32,20 @@ class IngestQueue:
         self._project_locks: dict[str, asyncio.Lock] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self._running = False
+        self._semaphore: asyncio.Semaphore | None = None
+
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        """Global concurrency gate shared by all projects.
+
+        Created lazily so the limit always comes from the active config, and
+        built inside a running loop (asyncio.Semaphore binds to the loop).
+        """
+        if self._semaphore is None:
+            from app.config import get_config
+
+            limit = max(1, int(getattr(get_config().ingest, "max_concurrent_jobs", 4)))
+            self._semaphore = asyncio.Semaphore(limit)
+        return self._semaphore
 
     def start(self) -> None:
         self._running = True
@@ -337,9 +351,12 @@ class IngestQueue:
         self, job_id: str, project_id: str, project_dir: str, source_path: str, *, resume_step: int = 0
     ) -> None:
         lock = self._get_lock(project_id)
+        # Per-project lock keeps one project's jobs serial (index.md races);
+        # the global semaphore bounds how many projects compile at once.
         async with lock:
             await self._wait_until_resumed(job_id)
-            await self._execute(job_id, project_id, project_dir, source_path, resume_step=resume_step)
+            async with self._get_semaphore():
+                await self._execute(job_id, project_id, project_dir, source_path, resume_step=resume_step)
 
     async def _update_job(self, job_id: str, **kwargs) -> None:
         async with async_session() as db:

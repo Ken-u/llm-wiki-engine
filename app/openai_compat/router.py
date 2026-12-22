@@ -186,10 +186,21 @@ async def chat_completions(
             system_prompt = agent.system_prompt
             max_tool_calls = agent.max_tool_calls
 
+    # A parent project split into sub-projects answers across all of them.
+    from app.projects.aggregate import get_aggregate_agent, query_projects
+
+    query_targets = await query_projects(db, project)
+    extra_projects = query_targets if len(query_targets) > 1 else None
+    if extra_projects:
+        aggregate_agent = await get_aggregate_agent(db, project)
+        if aggregate_agent is not None and not system_prompt:
+            system_prompt = aggregate_agent.system_prompt or ""
+
     # Run knowledge lookup
     content = await knowledge_lookup(
         project, user_message, system_prompt, max_tool_calls=max_tool_calls,
         use_fast_model=use_fast_model,
+        extra_projects=extra_projects,
     )
 
     # Estimate token usage

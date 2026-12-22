@@ -20,7 +20,7 @@ from app.auth.deps import get_current_user
 from app.auth.models import User
 from app.config import get_config
 from app.database import get_db
-from app.projects.models import Project
+from app.projects.models import Project, ProjectMember
 
 router = APIRouter(prefix="/api/agents", tags=["agents"])
 
@@ -100,7 +100,15 @@ async def _get_agent_or_404(db: AsyncSession, agent_id: str, user: User) -> Agen
     if not agent:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Agent not found")
     if agent.created_by != user.id and user.role != "admin":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Not the agent owner")
+        # A parent project's aggregate agent belongs to the project, not to a
+        # single user: members of that project may use it.
+        from app.projects.aggregate import aggregate_agent_owner_project
+        from app.projects.service import check_membership
+
+        owner_project = await aggregate_agent_owner_project(db, agent.id)
+        if owner_project is None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Not the agent owner")
+        await check_membership(db, owner_project.id, user)
     return agent
 
 
@@ -176,7 +184,24 @@ async def list_agents(
     if user.role == "admin":
         stmt = select(Agent).order_by(Agent.created_at.desc())
     else:
-        stmt = select(Agent).where(Agent.created_by == user.id).order_by(Agent.created_at.desc())
+        from app.projects.models import Project as _Project
+
+        # Own agents plus aggregate agents of projects the user belongs to.
+        member_project_ids = (
+            select(ProjectMember.project_id).where(ProjectMember.user_id == user.id)
+        )
+        aggregate_agent_ids = (
+            select(_Project.aggregate_agent_id)
+            .where(_Project.id.in_(member_project_ids))
+            .where(_Project.aggregate_agent_id.is_not(None))
+        )
+        stmt = (
+            select(Agent)
+            .where(
+                (Agent.created_by == user.id) | (Agent.id.in_(aggregate_agent_ids))
+            )
+            .order_by(Agent.created_at.desc())
+        )
     agents = list((await db.execute(stmt)).scalars().all())
     result = []
     for a in agents:

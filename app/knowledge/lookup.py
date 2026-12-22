@@ -53,24 +53,31 @@ async def knowledge_lookup(
     max_tool_calls: int = 10,
     *,
     use_fast_model: bool = False,
+    extra_projects: list[Project] | None = None,
 ) -> str:
     """Main entry point for knowledge lookup.
 
     Routes between fast path (definition) and slow path (Agent tool loop).
     Slow path never includes ticket project tools.
+
+    ``extra_projects`` lets a parent project look up across its sub-projects
+    (see ``app.projects.aggregate.query_projects``).
     """
+    projects = [project, *(extra_projects or [])]
+
     # Fast path: only for definition-style queries
     if is_definition_query(message):
         term = extract_term_from_definition_query(message)
-        result = fast_lookup(project.disk_path, term)
-        if result:
-            logger.info("knowledge fast-path hit: term=%r matched_by=%s", term, result.matched_by)
-            return _format_fast_result(result)
+        for target in projects:
+            result = fast_lookup(target.disk_path, term)
+            if result:
+                logger.info("knowledge fast-path hit: term=%r matched_by=%s", term, result.matched_by)
+                return _format_fast_result(result)
 
     # Slow path: full Agent tool-calling loop, no ticket project
     logger.info("knowledge slow-path: message=%r", message[:80])
     ctx = ToolContext(
-        main_projects=[project],
+        main_projects=projects,
         ticket_project=None,
     )
     text = await run_agent_turn_collect(
