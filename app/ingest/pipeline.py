@@ -22,7 +22,7 @@ from pathlib import Path
 
 import aiofiles
 
-from app.documents.parser import parse_document
+from app.documents.parser import UnsupportedDocumentType, parse_document
 from app.ingest.cache import check_cache, update_cache
 from app.ingest.files import source_identity
 from app.ingest.knowledge_tool import collect_with_main_knowledge_tools, get_case_library_main_projects
@@ -151,7 +151,15 @@ async def auto_ingest(
     # ── Parse document ──
     await _ensure_not_paused(should_pause)
     await cb.report("Parsing document...")
-    content = parse_document(src)
+    try:
+        content = parse_document(src)
+    except UnsupportedDocumentType:
+        # Assets (figures, diagrams) are referenced from markdown sources but
+        # are not compilable documents: skip them instead of feeding binary
+        # bytes to the LLM. Any job queued before the type filter is dropped.
+        logger.info("Skipping unsupported document type: %s", source_path)
+        await _remove_checkpoint(project_dir, source_path)
+        return []
     if not content.strip():
         logger.warning("Empty content from %s, skipping", source_path)
         return []

@@ -18,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.auth.deps import get_current_user
 from app.auth.models import User
 from app.database import get_db
-from app.documents.parser import parse_document
+from app.documents.parser import UnsupportedDocumentType, parse_document
 from app.ingest.cache import content_hash, load_cache
 from app.ingest.enqueue_service import execute_ingest_enqueue, run_enqueue_task
 from app.ingest.enqueue_tasks import (
@@ -36,6 +36,7 @@ from app.ingest.files import (
     build_ingest_record_page,
     filter_and_sort_items,
     is_ingest_records_request,
+    is_project_source_asset,
     is_project_source_file,
     list_project_source_files,
     list_source_tree,
@@ -226,6 +227,9 @@ async def _build_file_items(
         try:
             if content_hash(parse_document(src)) != cache[cache_key]:
                 changed_identities.add(identity)
+        except UnsupportedDocumentType:
+            # Assets are not compiled, so they can never be "changed sources".
+            continue
         except Exception:
             changed_identities.add(identity)
 
@@ -289,7 +293,9 @@ def _resolve_source_file(root: Path, source_file: str) -> Path:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Invalid source file: {source_file}") from None
     if not src.exists() or not src.is_file():
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Source file not found: {source_file}")
-    if not is_project_source_file(src, source_root):
+    # Preview is read-only, so figures referenced from markdown stay viewable
+    # even though they are no longer listed or queued for compilation.
+    if not is_project_source_asset(src, source_root):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Invalid source file: {source_file}")
     return src
 

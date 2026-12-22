@@ -11,7 +11,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Callable, Literal
 
-from app.documents.parser import parse_document
+from app.documents.parser import UnsupportedDocumentType, is_supported_document, parse_document
 from app.ingest.cache import content_hash
 
 IngestFileStatus = Literal["processing", "queued", "failed", "updated", "not_queued", "compiled"]
@@ -165,7 +165,7 @@ def preferred_source_root(project_dir: str) -> Path:
     return project_root
 
 
-def is_project_source_file(path: Path, source_root: Path) -> bool:
+def _is_inside_source_tree(path: Path, source_root: Path) -> bool:
     if not path.is_file() or path.name.startswith("."):
         return False
     try:
@@ -173,6 +173,21 @@ def is_project_source_file(path: Path, source_root: Path) -> bool:
     except ValueError:
         return False
     return not any(part in _EXCLUDED_REPO_SOURCE_DIRS for part in rel.parts)
+
+
+def is_project_source_file(path: Path, source_root: Path) -> bool:
+    """True when ``path`` is a document that may be browsed, queued and compiled.
+
+    Figures (png/jpg/svg), diagrams (puml) and other assets referenced by
+    markdown documents live in the checkout but are not documents of their
+    own: compiling them only feeds binary bytes to the LLM.
+    """
+    return _is_inside_source_tree(path, source_root) and is_supported_document(path)
+
+
+def is_project_source_asset(path: Path, source_root: Path) -> bool:
+    """Documents *and* the assets they reference (used for read-only preview)."""
+    return _is_inside_source_tree(path, source_root)
 
 
 def is_project_source_dir(path: Path, source_root: Path) -> bool:
@@ -479,6 +494,9 @@ def detect_changed_identities(source_dir: Path, cache: dict[str, str]) -> set[st
         try:
             if content_hash(parse_document(src)) != cache[cache_key]:
                 changed.add(identity)
+        except UnsupportedDocumentType:
+            # Cached assets (from before the type filter) cannot change.
+            continue
         except Exception:
             changed.add(identity)
     return changed

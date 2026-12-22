@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi import APIRouter, BackgroundTasks, Depends, File, UploadFile, HTTPException, status
 from fastapi.responses import PlainTextResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -28,6 +30,14 @@ async def upload_document(
 
     if not file.filename:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Missing filename")
+
+    from app.documents.parser import is_supported_document, supported_extensions
+
+    if not is_supported_document(Path(file.filename)):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            f"不支持的文件类型，仅支持 {', '.join(sorted(supported_extensions()))}",
+        )
 
     content = await file.read()
     if len(content) > 50 * 1024 * 1024:  # 50MB limit

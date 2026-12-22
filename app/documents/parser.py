@@ -58,11 +58,25 @@ _PARSERS = {
 }
 
 
+class UnsupportedDocumentType(ValueError):
+    """Raised when a file is not a supported document format."""
+
+
+def is_supported_document(path: Path) -> bool:
+    return path.suffix.lower() in _PARSERS
+
+
 def parse_document(path: Path) -> str:
+    """Extract text from a document.
+
+    Unknown extensions are rejected instead of being read as text: figures
+    (png/jpg/svg), diagrams (puml) and other binary assets referenced by
+    markdown documents must never reach the LLM as garbled bytes.
+    """
     ext = path.suffix.lower()
     parser = _PARSERS.get(ext)
     if parser is None:
-        return parse_text(path)
+        raise UnsupportedDocumentType(f"Unsupported document type: {ext or path.name}")
     return parser(path)
 
 

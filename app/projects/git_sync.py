@@ -15,7 +15,7 @@ from urllib.parse import quote, urlparse, urlunparse
 from sqlalchemy import select, update
 
 from app.database import async_session
-from app.documents.parser import parse_document
+from app.documents.parser import UnsupportedDocumentType, parse_document
 from app.ingest.cache import check_cache
 from app.ingest.files import provider_source_root
 from app.ingest.models import IngestJob
@@ -704,6 +704,9 @@ async def sync_source_repository(
                     source_identity = src_file.resolve().relative_to(source_root.resolve()).as_posix()
                     if not await check_cache(project.disk_path, source_identity, content):
                         changed_files.append(src_file)
+                except UnsupportedDocumentType:
+                    # Assets (figures, diagrams) are not compilable documents.
+                    continue
                 except Exception:
                     changed_files.append(src_file)
                 # Report every 50 files plus the final one to limit DB writes.

@@ -27,21 +27,32 @@ def read_document_content(project: Project, doc_path: str) -> str | None:
         return None
     if not target.is_file():
         return None
-    from app.documents.parser import parse_document
-    return parse_document(target)
+    from app.documents.parser import UnsupportedDocumentType, parse_document
+
+    try:
+        return parse_document(target)
+    except UnsupportedDocumentType:
+        return None
 
 
 def list_documents(project: Project) -> list[dict]:
+    from app.documents.parser import is_supported_document
+
     source_dir = Path(project.disk_path) / "raw" / "sources"
     if not source_dir.exists():
         return []
     docs = []
     for f in sorted(source_dir.rglob("*")):
-        if f.is_file() and not f.name.startswith("."):
-            rel = f.relative_to(source_dir).as_posix()
-            docs.append({
-                "name": rel,
-                "path": f.relative_to(project.disk_path).as_posix(),
-                "size": f.stat().st_size,
-            })
+        if not f.is_file() or f.name.startswith("."):
+            continue
+        # Figures and other assets are not documents; they are referenced from
+        # markdown sources and must not be listed as compilable documents.
+        if not is_supported_document(f):
+            continue
+        rel = f.relative_to(source_dir).as_posix()
+        docs.append({
+            "name": rel,
+            "path": f.relative_to(project.disk_path).as_posix(),
+            "size": f.stat().st_size,
+        })
     return docs
