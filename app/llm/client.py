@@ -441,6 +441,22 @@ def _parse_nonstream_tool_response(resp) -> LLMResponse:
     )
 
 
+def _normalize_tool_index(raw) -> int:
+    """Coerce a provider's tool-call index to int.
+
+    Some OpenAI-compatible gateways stream ``index`` as a string ("0") on some
+    chunks and as an int on others; mixing both as dict keys makes the final
+    ``sorted()`` blow up with "'<' not supported between instances of 'str'
+    and 'int'".
+    """
+    if isinstance(raw, bool) or raw is None:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 async def _parse_stream_tool_response(resp, should_cancel: ShouldCancel) -> LLMResponse:
     content_parts: list[str] = []
     finish_reason: str | None = None
@@ -471,7 +487,7 @@ async def _parse_stream_tool_response(resp, should_cancel: ShouldCancel) -> LLMR
 
         delta_tool_calls = getattr(delta, "tool_calls", None) or []
         for tc in delta_tool_calls:
-            idx = getattr(tc, "index", 0) or 0
+            idx = _normalize_tool_index(getattr(tc, "index", 0))
             entry = tool_map.setdefault(idx, {"id": "", "name": "", "arguments": ""})
             tc_id = getattr(tc, "id", None)
             if tc_id:
